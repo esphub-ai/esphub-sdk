@@ -3,8 +3,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "fake-idf.h"
-#include "firmware/components/eh_agent/src/eh_agent.c"
-#include "firmware/components/eh_agent/src/eh_console.c"
+#include "src/eh_agent.c"
+#include "src/eh_console.c"
 
 struct fake_queue { unsigned cap, size, count, head; unsigned char *items; };
 struct fake_semaphore { bool pending; };

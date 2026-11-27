@@ -1,0 +1,58 @@
+name: Test
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+permissions: {contents: read}
+jobs:
+  host:
+    name: Host tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: eh_agent, persist-credentials: false}
+      - uses: actions/setup-node@v4
+        with: {node-version: 24}
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq pkg-config libcjson-dev
+      - run: npm test
+        working-directory: eh_agent
+      - name: Check that the tag matches EH_SDK_VERSION
+        if: github.ref_type == 'tag'
+        working-directory: eh_agent
+        run: |
+          version=$(sed -n 's/^#define EH_SDK_VERSION "\(.*\)"$/\1/p' include/eh_agent.h)
+          test "v$version" = "$GITHUB_REF_NAME"
+
+  qemu:
+    name: QEMU probe (ESP-IDF 5.4.1, esp32s3)
+    runs-on: ubuntu-24.04
+    container: espressif/idf:v5.4.1
+    steps:
+      # ESP-IDF names a component after its directory.
+      - uses: actions/checkout@v4
+        with: {path: eh_agent, persist-credentials: false}
+      - name: Install QEMU
+        shell: bash
+        run: |
+          apt-get update -qq && apt-get install -y -qq libglib2.0-0 libpixman-1-0 libsdl2-2.0-0 libslirp0 libgcrypt20
+          . "$IDF_PATH/export.sh" >/dev/null
+          python "$IDF_PATH/tools/idf_tools.py" install qemu-xtensa
+      - name: Build and run the SDK probe
+        shell: bash
+        run: |
+          . "$IDF_PATH/export.sh" >/dev/null
+          python eh_agent/tests/fixtures/agent-qemu/run.py --target esp32s3 --build-dir "$RUNNER_TEMP/agent-qemu"
+
+  idf6:
+    name: Build (ESP-IDF 6.1.1, esp32s3)
+    runs-on: ubuntu-24.04
+    container: espressif/idf:v6.1.1
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: eh_agent, persist-credentials: false}
+      - name: Build the SDK probe with managed cJSON and MQTT
+        shell: bash
+        run: |
+          . "$IDF_PATH/export.sh" >/dev/null
+          idf.py -C eh_agent/tests/fixtures/agent-qemu -B "$RUNNER_TEMP/idf6" -D SDKCONFIG="$RUNNER_TEMP/idf6.sdkconfig" -D IDF_TARGET=esp32s3 build

@@ -1,0 +1,7 @@
+build/
+managed_components/
+dependencies.lock
+sdkconfig
+sdkconfig.old
+node_modules/
+__pycache__/

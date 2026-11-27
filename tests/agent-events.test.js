@@ -90,7 +90,7 @@ for (const ota of [false, true]) {
         "-I" + dir,
         "-I" + fixture,
         "-I" + resolve("."),
-        "-Ifirmware/components/eh_agent/include",
+        "-Iinclude",
       ];
       const exe = join(dir, "agent-test");
       execFileSync(
