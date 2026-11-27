@@ -55,4 +55,5 @@ jobs:
         shell: bash
         run: |
           . "$IDF_PATH/export.sh" >/dev/null
-          idf.py -C eh_agent/tests/fixtures/agent-qemu -B "$RUNNER_TEMP/idf6" -D SDKCONFIG="$RUNNER_TEMP/idf6.sdkconfig" -D IDF_TARGET=esp32s3 build
+          cd eh_agent/tests/fixtures/agent-qemu
+          idf.py -B "$RUNNER_TEMP/idf6" -D SDKCONFIG="$RUNNER_TEMP/idf6.sdkconfig" -D IDF_TARGET=esp32s3 -D 'SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.idf6' build

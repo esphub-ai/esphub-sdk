@@ -1,0 +1,6 @@
+# Build check on ESP-IDF 6: Wi-Fi networking instead of QEMU OpenETH, whose PHY
+# driver moved out of ESP-IDF 6, and the CSR writer that mbedTLS 4 leaves off.
+# CONFIG_ETH_USE_OPENETH is not set
+# CONFIG_EH_NET_OPENETH is not set
+CONFIG_MBEDTLS_X509_CREATE_C=y
+CONFIG_MBEDTLS_X509_CSR_WRITE_C=y

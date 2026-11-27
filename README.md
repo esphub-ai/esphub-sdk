@@ -12,7 +12,7 @@ void app_main(void)
 }
 ```
 
-Supported ESP-IDF: 5.4 and later. On ESP-IDF 6, cJSON and MQTT come from the component registry.
+Supported ESP-IDF: 5.4 and later. On ESP-IDF 6, cJSON and MQTT come from the component registry, and the app must enable `CONFIG_MBEDTLS_X509_CREATE_C` and `CONFIG_MBEDTLS_X509_CSR_WRITE_C` because mbedTLS 4 leaves the CSR writer off.
 
 ## Use it in a project
 
