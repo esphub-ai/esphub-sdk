@@ -50,7 +50,6 @@ for (const ota of [false, true]) {
         "freertos/event_groups.h",
         "esp_log.h",
         "esp_timer.h",
-        "esp_pm.h",
         "esp_random.h",
         "esp_system.h",
         "esp_mac.h",
