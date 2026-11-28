@@ -14,5 +14,5 @@ idf_component_register(
     INCLUDE_DIRS "include"
     PRIV_INCLUDE_DIRS "src"
     REQUIRES esp_partition esp_http_client ${json_component} esp_event
-    PRIV_REQUIRES esp_pm bt ${mqtt_component} app_update nvs_flash esp_netif esp_wifi esp_eth esp_timer esp-tls mbedtls
+    PRIV_REQUIRES bt ${mqtt_component} app_update nvs_flash esp_netif esp_wifi esp_eth esp_timer esp-tls mbedtls
                   esp_app_format esp_system log heap)
