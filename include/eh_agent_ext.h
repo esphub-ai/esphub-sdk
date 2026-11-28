@@ -9,6 +9,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include "esp_err.h"
+#include "eh_agent.h"
 #include "eh_hub.h"
 #include "esp_partition.h"
 #include "esp_http_client.h"
@@ -65,8 +66,7 @@ void eh_schedule_reboot(uint32_t delay_ms);
 
 bool eh_net_has_ip(void);
 
-/* ---- Wi-Fi networks (SDK-managed networking only) ---- */
-#define EH_WIFI_MAX 5
+/* ---- Wi-Fi (scan and join need SDK-managed Wi-Fi, see eh_manage_wifi) ---- */
 typedef struct {
     char ssid[33];
     int8_t rssi;
@@ -74,15 +74,18 @@ typedef struct {
     int auth; /* wifi_auth_mode_t */
     uint8_t bssid[6]; /* strongest AP; connection hint for this scan only */
 } eh_ap_t;
-/* Save (or move to the front) a network; up to EH_WIFI_MAX, oldest dropped. */
-esp_err_t eh_wifi_add(const char *ssid, const char *pass, bool hidden);
-esp_err_t eh_wifi_forget(const char *ssid);
 int eh_wifi_count(void);
 /* Appends {ssid, hidden, open, current} objects (no passwords). */
 void eh_wifi_saved_json(cJSON *arr);
 /* Blocking scan (~2-3 s), serialised with connection attempts; one entry per SSID, strongest first. */
 int eh_wifi_scan(eh_ap_t *out, int max, uint32_t timeout_ms);
+/* The connected network, whoever owns the station. */
 bool eh_wifi_current(char *ssid, size_t len);
+/* Queue a trial on the SDK-managed station; the network is saved only after it obtains
+ * an IP address. false if the input is invalid, a trial is active or Wi-Fi is not managed. */
+bool eh_wifi_join(const char *ssid, const char *password, bool hidden);
+/* "idle", "joining", "saved", "failed", or "unavailable". */
+const char *eh_wifi_join_state(void);
 bool eh_wifi_join_saved(const char *ssid);
 const char *eh_wifi_auth_str(int auth);
 void eh_wifi_setup_command(cJSON *request, cJSON *reply);

@@ -40,20 +40,21 @@ static esp_err_t esp_event_handler_register(esp_event_base_t base, int32_t id, e
 { if (id == ESP_EVENT_ANY_ID) id = WIFI_EVENT_STA_DISCONNECTED; assert(id > 0 && id < 7); handlers[id] = handler; handler_args[id] = arg; return ESP_OK; }
 #include "src/eh_net.c"
 
-eh_config_t g_eh_cfg = EH_CONFIG_DEFAULT();
-static unsigned wakes, disconnects, got_ips;
+static unsigned wakes, disconnects, got_ips, managed_calls;
 void eh_agent_notify(void) { ++wakes; }
 void eh_wifi_on_started(void) { }
 void eh_wifi_on_disconnected(int reason) { assert(reason == 7); ++disconnects; }
 void eh_wifi_on_got_ip(void) { ++got_ips; }
 esp_err_t eh_wifi_init(void) { return ESP_OK; }
-esp_err_t eh_wifi_set_managed(bool enabled) { return ESP_OK; }
+esp_err_t eh_wifi_set_managed(bool enabled) { assert(enabled); ++managed_calls; return ESP_OK; }
 int eh_wifi_count(void) { return 0; }
 esp_err_t eh_nvs_get_str(const char *key, char *out, size_t len) { out[0] = 0; return ESP_ERR_NOT_FOUND; }
 
 int main(void)
 {
-    assert(eh_net_start(true) == ESP_OK);
+    assert(eh_manage_wifi() == ESP_ERR_INVALID_STATE && !managed_calls); /* before the agent starts */
+    assert(eh_net_start() == ESP_OK);
+    assert(!managed_calls); /* starting the agent never takes the Wi-Fi driver */
     ip_event_got_ip_t ip = { .ip_info.ip.addr = 42 };
     wifi_event_sta_disconnected_t lost = { .reason = 7 };
     assert(handlers[IP_EVENT_STA_GOT_IP] && handlers[IP_EVENT_ETH_GOT_IP]);
@@ -72,5 +73,6 @@ int main(void)
     assert(eh_net_has_ip()); /* station teardown leaves Ethernet available to the Agent */
     handlers[IP_EVENT_ETH_LOST_IP](handler_args[IP_EVENT_ETH_LOST_IP], IP_EVENT, IP_EVENT_ETH_LOST_IP, NULL);
     assert(!eh_net_has_ip() && wakes == 7);
+    assert(eh_manage_wifi() == ESP_OK && managed_calls == 1); /* opt-in */
     puts("native network loss wake callbacks: ok");
 }

@@ -184,7 +184,8 @@ static int cmd_wifi(int argc, char **argv, eh_out_t *out)
         eh_ap_t aps[20];
         int n = eh_wifi_scan(aps, 20, 20000);
         if (n < 0) {
-            eh_outf(out, "scan failed (busy or not available)\n");
+            eh_outf(out, eh_wifi_managed() ? "scan failed (busy)\n"
+                                           : "scan unavailable: the application manages Wi-Fi\n");
             return 1;
         }
         for (int i = 0; i < n; i++) {
@@ -201,7 +202,7 @@ static int cmd_wifi(int argc, char **argv, eh_out_t *out)
         return e == ESP_OK ? 0 : 1;
     }
     if (strcmp(argv[1], "forget") == 0 && argc >= 3) {
-        esp_err_t e = eh_wifi_forget(argv[2]);
+        esp_err_t e = eh_wifi_remove(argv[2]);
         eh_outf(out, e == ESP_OK ? "forgot %s\n" : "%s is not saved\n", argv[2]);
         return e == ESP_OK ? 0 : 1;
     }

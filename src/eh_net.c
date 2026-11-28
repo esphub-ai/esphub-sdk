@@ -17,6 +17,7 @@
 #include "esp_eth_mac_openeth.h"
 #endif
 #include "eh_priv.h"
+#include "eh_ble.h"
 
 /* A station handoff must never clear an independent Ethernet uplink. */
 static _Atomic uint32_t s_sta_ip;
@@ -87,7 +88,9 @@ static esp_err_t observe_uplink(const char *key, int got, int lost, _Atomic uint
     return ESP_OK;
 }
 
-esp_err_t eh_net_start(bool manage)
+static bool s_net_started;
+
+esp_err_t eh_net_start(void)
 {
     esp_err_t e = esp_netif_init();
     if (e != ESP_OK && e != ESP_ERR_INVALID_STATE) {
@@ -106,8 +109,20 @@ esp_err_t eh_net_start(bool manage)
                         EH_TAG, "PPP IP");
 #endif
 
+#if !CONFIG_EH_NET_OPENETH
+    ESP_RETURN_ON_ERROR(eh_wifi_init(), EH_TAG, "wifi manager");
+    ESP_RETURN_ON_ERROR(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, on_wifi, NULL), EH_TAG, "watch station");
+#endif
+    s_net_started = true;
+    return ESP_OK;
+}
+
+esp_err_t eh_manage_wifi(void)
+{
+    if (!s_net_started) return ESP_ERR_INVALID_STATE;
 #if CONFIG_EH_NET_OPENETH
-    if (!manage) return ESP_OK;
+    static bool started;
+    if (started) return ESP_OK;
     eth_mac_config_t mac_config = ETH_MAC_DEFAULT_CONFIG();
     eth_phy_config_t phy_config = ETH_PHY_DEFAULT_CONFIG();
     phy_config.autonego_timeout_ms = 100;
@@ -120,11 +135,19 @@ esp_err_t eh_net_start(bool manage)
     esp_netif_t *netif = esp_netif_new(&ncfg);
     esp_netif_attach(netif, esp_eth_new_netif_glue(eth));
     ESP_LOGI(EH_TAG, "network: OpenCores Ethernet (QEMU)");
-    return esp_eth_start(eth);
+    esp_err_t e = esp_eth_start(eth);
+    started = e == ESP_OK;
+    return e;
 #else
-    ESP_RETURN_ON_ERROR(eh_wifi_init(), EH_TAG, "wifi manager");
-    ESP_RETURN_ON_ERROR(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, on_wifi, NULL), EH_TAG, "watch station");
-    return eh_wifi_set_managed(manage);
+    esp_err_t e = eh_wifi_set_managed(true);
+#if CONFIG_EH_BLE_WIFI
+    static bool ble; /* Launcher-only BLE provisioning, started once with the station. */
+    if (e == ESP_OK && !ble) {
+        eh_ble_init();
+        ble = true;
+    }
+#endif
+    return e;
 #endif
 }
 

@@ -49,7 +49,7 @@ BaseType_t __wrap_xQueueSemaphoreTake(QueueHandle_t queue, TickType_t ticks)
     return result;
 }
 
-esp_err_t __wrap_eh_net_start(bool manage) { (void)manage; return ESP_OK; }
+esp_err_t __wrap_eh_net_start(void) { return ESP_OK; }
 bool __wrap_eh_net_has_ip(void) { return has_ip; }
 bool __wrap_eh_iot_start(const char *boot, const char *hub, const char *token)
 {
@@ -106,8 +106,7 @@ void app_main(void)
     CHECK(eh_nvs_set_str("hub", "qemu.invalid") == ESP_OK);
     CHECK(eh_nvs_set_str(EH_KEY_TOKEN, "eh_dev_qemu_dummy_not_a_credential") == ESP_OK);
     CHECK(eh_cmd_register("qemu.probe", "simulator probe", probe_command) == ESP_OK);
-    eh_config_t cfg = EH_CONFIG_DEFAULT();
-    CHECK(eh_agent_start_with_config(&cfg) == ESP_OK);
+    CHECK(eh_agent_start() == ESP_OK);
 
     idle("initial_offline");
     CHECK(!starts && !eh_connected());
