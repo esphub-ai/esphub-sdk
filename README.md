@@ -2,6 +2,8 @@
 
 `eh_agent` is the device side of the [EspHub](https://github.com/esphub-ai/esphub) protocol, packaged as an ESP-IDF component. An application links it and calls `eh_agent_start()`. The SDK then connects to the Hub, reports status and events, accepts commands, and enters the EspHub Bootloader for OTA. The public API is in `include/eh_agent.h`, and `Kconfig` lists the options.
 
+To add EspHub to existing firmware, follow [docs/porting.md](docs/porting.md): call order, choosing a Wi-Fi mode, and the NVS, OTA and time rules.
+
 `eh_agent_start()` never touches the Wi-Fi driver. The agent connects over whichever uplink (Wi-Fi station, Ethernet or PPP) obtains an IP address. An app without its own Wi-Fi code lets the SDK manage the station:
 
 ```c

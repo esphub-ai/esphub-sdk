@@ -22,7 +22,10 @@ extern "C" {
 
 /* Start the agent: Hub connection, status, events, messages and commands. It never
  * touches the Wi-Fi driver. The agent connects over whichever uplink (Wi-Fi station,
- * Ethernet or PPP) obtains an IP address; call eh_manage_wifi() to let the SDK own Wi-Fi. */
+ * Ethernet or PPP) obtains an IP address; call eh_manage_wifi() to let the SDK own Wi-Fi.
+ * It initializes NVS (never erasing) and esp_netif, and creates the default event loop if
+ * it does not exist yet: firmware that calls ESP_ERROR_CHECK(esp_event_loop_create_default())
+ * must do so before this call. See docs/porting.md. */
 esp_err_t eh_agent_start(void);
 
 /* True while the hub MQTT session is up and our hello has been acknowledged. */
