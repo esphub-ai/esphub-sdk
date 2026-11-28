@@ -53,7 +53,11 @@ Decide once per firmware. There is no runtime handoff between the SDK and the fi
 
 - The firmware must not call `esp_wifi_init()`, `esp_netif_create_default_wifi_sta()`, `esp_wifi_start()`, `esp_wifi_set_config()` or `esp_wifi_connect()`. A second default station netif asserts.
 - Use the IP address the SDK obtains. Read the connected network with `esp_wifi_sta_get_ap_info()`.
-- Change saved networks with `eh_wifi_add()` and `eh_wifi_remove()`.
+- Change saved networks with `eh_wifi_add()` and `eh_wifi_remove()`. They only edit the saved list:
+  - While offline, the SDK retries at once, including a network just added.
+  - While connected, it keeps the current network and uses a new one on its next connection cycle, after a disconnect or reboot.
+  - Removing the network it is connected to makes it disconnect and try the others.
+  - There is no public "join now" call and no join progress. An on-device Wi-Fi screen saves the network and then watches `esp_wifi_sta_get_ap_info()` or `eh_connected()`.
 - `eh_manage_wifi()` returns `ESP_ERR_INVALID_STATE` if the firmware already initialized Wi-Fi.
 
 ### App-managed
