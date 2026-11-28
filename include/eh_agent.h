@@ -9,7 +9,7 @@
  */
 #pragma once
 
-#define EH_SDK_VERSION "8.2.0"
+#define EH_SDK_VERSION "8.3.0"
 
 #include <stdbool.h>
 #include <stddef.h>
