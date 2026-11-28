@@ -17,9 +17,9 @@ typedef int esp_err_t;
 #define ESP_ERR_INVALID_SIZE 0x104
 #define ESP_ERROR_CHECK(x) assert((x) == ESP_OK)
 
-#define ESP_LOGI(tag, fmt, ...) ((void)0)
-#define ESP_LOGW(tag, fmt, ...) ((void)0)
-#define ESP_LOGE(tag, fmt, ...) ((void)0)
+#define ESP_LOGI(tag, fmt, ...) ((void)(tag))
+#define ESP_LOGW(tag, fmt, ...) ((void)(tag))
+#define ESP_LOGE(tag, fmt, ...) ((void)(tag))
 
 #define CONFIG_IDF_FIRMWARE_CHIP_ID 9
 #define CONFIG_EH_BL_PROFILE "esp32s3-16mb"
@@ -118,14 +118,3 @@ psa_status_t psa_hash_setup(psa_hash_operation_t *op, int alg);
 psa_status_t psa_hash_update(psa_hash_operation_t *op, const uint8_t *in, size_t len);
 psa_status_t psa_hash_finish(psa_hash_operation_t *op, uint8_t *hash, size_t hash_size, size_t *hash_len);
 psa_status_t psa_hash_abort(psa_hash_operation_t *op);
-
-static inline size_t strlcpy(char *dst, const char *src, size_t size)
-{
-    size_t len = strlen(src);
-    if (size) {
-        size_t copy = len >= size ? size - 1 : len;
-        memcpy(dst, src, copy);
-        dst[copy] = '\0';
-    }
-    return len;
-}
