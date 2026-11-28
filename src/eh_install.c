@@ -13,18 +13,25 @@
 #include "esp_crt_bundle.h"
 #include "esp_app_format.h"
 #include "esp_app_desc.h"
+#include "psa/crypto.h"
 #include "eh_install.h"
 #include "eh_agent.h"
 #include "eh_agent_ext.h"
 #include "sdkconfig.h"
 
 #define CHUNK 4096
+#define ERASE_STEP (64 * 1024)
 #define URL_LIMIT 1024
 #define PROFILE_OFFSET (sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t) + sizeof(esp_app_desc_t))
 
 static const char *TAG = "install";
 typedef struct {
     char kind[16];
+    char label[17];
+    char sha256[65];
+    uint32_t expected_size;
+    bool has_sha256;
+    bool has_size;
     char url[URL_LIMIT + 1];
     char id[37];
 } inst_t;
@@ -33,6 +40,26 @@ static volatile bool s_running;
 static const esp_partition_t *app_partition(void)
 {
     return esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_ANY, "app");
+}
+
+static bool valid_sha256(const char *s)
+{
+    if (!s || strlen(s) != 64) return false;
+    for (int i = 0; i < 64; i++) {
+        char c = s[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    }
+    return true;
+}
+
+static void hex_encode(const uint8_t *in, size_t n, char *out)
+{
+    static const char hex[] = "0123456789abcdef";
+    for (size_t i = 0; i < n; i++) {
+        out[2 * i] = hex[in[i] >> 4];
+        out[2 * i + 1] = hex[in[i] & 0x0f];
+    }
+    out[2 * n] = '\0';
 }
 
 static bool https_url(const char *url)
@@ -48,8 +75,8 @@ static esp_err_t parse_args(const cJSON *a, inst_t **out, char *err, size_t n)
     const char *kind = cJSON_GetStringValue(cJSON_GetObjectItem(a, "kind"));
     const char *url = cJSON_GetStringValue(cJSON_GetObjectItem(a, "url"));
     const char *id = cJSON_GetStringValue(cJSON_GetObjectItem(a, "transfer_id"));
-    if (!kind || (strcmp(kind, "bootloader") && strcmp(kind, "app"))) {
-        snprintf(err, n, "Expected bootloader or app");
+    if (!kind || (strcmp(kind, "bootloader") && strcmp(kind, "app") && strcmp(kind, "partition"))) {
+        snprintf(err, n, "Expected bootloader, app, or partition");
         return ESP_ERR_INVALID_ARG;
     }
     if (!https_url(url) || strlen(url) > URL_LIMIT) {
@@ -60,7 +87,38 @@ static esp_err_t parse_args(const cJSON *a, inst_t **out, char *err, size_t n)
         snprintf(err, n, "Invalid transfer ID");
         return ESP_ERR_INVALID_ARG;
     }
-    inst_t *in = malloc(sizeof(*in));
+    bool is_part = !strcmp(kind, "partition");
+    const char *label = NULL;
+    const char *sha = NULL;
+    uint32_t expected_size = 0;
+    bool has_size = false;
+    if (is_part) {
+        label = cJSON_GetStringValue(cJSON_GetObjectItem(a, "label"));
+        if (!label || !label[0] || strlen(label) > 15) {
+            snprintf(err, n, "Invalid partition label");
+            return ESP_ERR_INVALID_ARG;
+        }
+        const cJSON *sha_item = cJSON_GetObjectItem(a, "sha256");
+        if (sha_item && !cJSON_IsNull(sha_item)) {
+            sha = cJSON_GetStringValue(sha_item);
+            if (!valid_sha256(sha)) {
+                snprintf(err, n, "Invalid sha256");
+                return ESP_ERR_INVALID_ARG;
+            }
+        }
+        const cJSON *size_item = cJSON_GetObjectItem(a, "image_size");
+        if (size_item && !cJSON_IsNull(size_item)) {
+            if (!cJSON_IsNumber(size_item) || size_item->valuedouble < 1 ||
+                size_item->valuedouble > (double)UINT32_MAX ||
+                (double)(uint32_t)size_item->valuedouble != size_item->valuedouble) {
+                snprintf(err, n, "Invalid image_size");
+                return ESP_ERR_INVALID_ARG;
+            }
+            expected_size = (uint32_t)size_item->valuedouble;
+            has_size = true;
+        }
+    }
+    inst_t *in = calloc(1, sizeof(*in));
     if (!in) {
         snprintf(err, n, "out of memory");
         return ESP_ERR_NO_MEM;
@@ -68,6 +126,13 @@ static esp_err_t parse_args(const cJSON *a, inst_t **out, char *err, size_t n)
     strlcpy(in->kind, kind, sizeof(in->kind));
     strlcpy(in->url, url, sizeof(in->url));
     strlcpy(in->id, id, sizeof(in->id));
+    if (label) strlcpy(in->label, label, sizeof(in->label));
+    if (sha) {
+        strlcpy(in->sha256, sha, sizeof(in->sha256));
+        in->has_sha256 = true;
+    }
+    in->expected_size = expected_size;
+    in->has_size = has_size;
     *out = in;
     return ESP_OK;
 }
@@ -76,7 +141,8 @@ static cJSON *receipt(const inst_t *in)
 {
     cJSON *d = cJSON_CreateObject();
     if (!d || !cJSON_AddStringToObject(d, "kind", in->kind) ||
-        !cJSON_AddStringToObject(d, "transfer_id", in->id)) {
+        !cJSON_AddStringToObject(d, "transfer_id", in->id) ||
+        (in->label[0] && !cJSON_AddStringToObject(d, "label", in->label))) {
         cJSON_Delete(d);
         return NULL;
     }
@@ -163,9 +229,107 @@ static bool valid_header(const uint8_t *header, const inst_t *in)
     return memcmp(profile, EH_BL_IMAGE_PREFIX, sizeof(EH_BL_IMAGE_PREFIX) - 1) != 0;
 }
 
+static esp_err_t erase_partition_chunked(const esp_partition_t *target)
+{
+    uint32_t offset = 0;
+    while (offset < target->size) {
+        uint32_t remaining = target->size - offset;
+        uint32_t step = remaining >= ERASE_STEP ? ERASE_STEP : remaining;
+        esp_err_t rc = esp_partition_erase_range(target, offset, step);
+        if (rc != ESP_OK) return rc;
+        offset += step;
+        if (offset < target->size) vTaskDelay(1);
+    }
+    return ESP_OK;
+}
+
+static bool run_partition_install(inst_t *in)
+{
+    const esp_partition_t *app = app_partition();
+    const esp_partition_t *target =
+        esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, in->label);
+    bool private_artifact = is_private_artifact(in->url), safe_redirect = false;
+    esp_http_client_config_t config = {
+        .url = in->url, .crt_bundle_attach = esp_crt_bundle_attach, .timeout_ms = 20000,
+        .transport_type = HTTP_TRANSPORT_OVER_SSL, .buffer_size = 2048, .buffer_size_tx = 4096,
+        .disable_auto_redirect = true, .event_handler = on_header, .user_data = &safe_redirect,
+    };
+    esp_http_client_handle_t c = esp_http_client_init(&config);
+    uint8_t *buf = malloc(CHUNK);
+    psa_hash_operation_t sha = PSA_HASH_OPERATION_INIT;
+    bool touched = false;
+    int64_t length = 0;
+    uint32_t written = 0;
+    const char *fail = NULL;
+    if (!c || !buf) { fail = "Out of memory"; goto out; }
+    if (!app || !target || target->readonly ||
+        (uint64_t)target->address < (uint64_t)app->address + app->size) {
+        fail = "Invalid or protected target partition"; goto out;
+    }
+    uint32_t limit = target->size;
+    if (in->has_size && in->expected_size > limit) { fail = "Download exceeds target size"; goto out; }
+    eh_set_install_state("downloading");
+    fail = open_download(c, private_artifact, &safe_redirect, &length);
+    if (fail) goto out;
+    if (length > limit) { fail = "Download exceeds target size"; goto out; }
+    if (in->has_size && length > 0 && (uint64_t)length != in->expected_size) {
+        fail = "Download size mismatch"; goto out;
+    }
+    if (psa_crypto_init() != PSA_SUCCESS || psa_hash_setup(&sha, PSA_ALG_SHA_256) != PSA_SUCCESS) {
+        fail = "SHA-256 init failed"; goto out;
+    }
+    touched = true;
+    if (erase_partition_chunked(target) != ESP_OK) { fail = "Flash erase failed"; goto out; }
+    for (;;) {
+        int n = esp_http_client_read(c, (char *)buf, CHUNK);
+        if (n < 0) { fail = "HTTPS read failed"; goto out; }
+        if (!n) break;
+        if ((uint32_t)n > limit - written) { fail = "Download exceeds target size"; goto out; }
+        if (psa_hash_update(&sha, buf, (size_t)n) != PSA_SUCCESS) { fail = "SHA-256 update failed"; goto out; }
+        if (esp_partition_write(target, written, buf, (size_t)n) != ESP_OK) { fail = "Flash write failed"; goto out; }
+        written += (uint32_t)n;
+    }
+    if (!written || (length > 0 && written != (uint32_t)length) ||
+        (in->has_size && written != in->expected_size) || !esp_http_client_is_complete_data_received(c)) {
+        fail = "Incomplete download"; goto out;
+    }
+    eh_set_install_state("verifying");
+    uint8_t digest[32];
+    size_t digest_len = 0;
+    if (psa_hash_finish(&sha, digest, sizeof(digest), &digest_len) != PSA_SUCCESS || digest_len != sizeof(digest)) {
+        fail = "SHA-256 verification failed"; goto out;
+    }
+    char actual_sha[65];
+    hex_encode(digest, sizeof(digest), actual_sha);
+    if (in->has_sha256 && strcmp(actual_sha, in->sha256) != 0) {
+        fail = "SHA-256 verification failed"; goto out;
+    }
+    cJSON *result = receipt(in);
+    if (!result || !cJSON_AddNumberToObject(result, "bytes", written) ||
+        !cJSON_AddStringToObject(result, "sha256", actual_sha)) {
+        cJSON_Delete(result);
+        fail = "Cannot build install receipt"; goto out;
+    }
+    if (!save_result("install.done", result, NULL)) {
+        fail = "Cannot persist install receipt"; goto out;
+    }
+
+out:
+    psa_hash_abort(&sha);
+    if (fail && touched && target && target->size >= CHUNK) {
+        (void)esp_partition_erase_range(target, 0, CHUNK);
+    }
+    if (c) esp_http_client_cleanup(c);
+    free(buf);
+    if (fail) { emit_failed(in, fail); return false; }
+    eh_set_install_state("done");
+    return false;
+}
+
 /* Write the firmware header last so a partial image cannot boot. */
 static bool run_install(inst_t *in)
 {
+    if (!strcmp(in->kind, "partition")) return run_partition_install(in);
     bool bootloader = !strcmp(in->kind, "bootloader");
     const esp_partition_t *run = esp_ota_get_running_partition();
     const esp_partition_t *target = app_partition();
@@ -317,9 +481,11 @@ void eh_install_reconcile_boot(void)
     } else if (cJSON_IsObject(marker) && !cJSON_GetObjectItem(marker, "t")) {
         const char *kind = cJSON_GetStringValue(cJSON_GetObjectItem(marker, "kind"));
         const char *id = cJSON_GetStringValue(cJSON_GetObjectItem(marker, "transfer_id"));
+        const char *label = cJSON_GetStringValue(cJSON_GetObjectItem(marker, "label"));
         cJSON *data = cJSON_CreateObject();
         if (kind && id && cJSON_AddStringToObject(data, "kind", kind) &&
             cJSON_AddStringToObject(data, "transfer_id", id) &&
+            (!label || cJSON_AddStringToObject(data, "label", label)) &&
             cJSON_AddStringToObject(data, "error", "Installation interrupted")) {
             save_result("install.failed", data, NULL);
         } else {
