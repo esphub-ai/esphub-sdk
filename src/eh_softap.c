@@ -44,7 +44,7 @@ static const char page[] =
     "if(r.error)return o.textContent=r.error;o.textContent='Connecting...';const t=setInterval(()=>"
     "api({op:'wifi.status'}).then(x=>{o.textContent=x.hub?'Online. You can close this page.':"
     "x.state=='failed'?'Could not join. Check the password.':'Connecting...';if(x.hub||x.state=='failed')"
-    "clearInterval(t)}).catch(()=>o.textContent='Reconnecting to the device hotspot...'),2000)})";
+    "clearInterval(t)}).catch(()=>o.textContent='Reconnecting to the device hotspot...'),2000)})</script>";
 
 static esp_netif_t *s_netif;
 static httpd_handle_t s_http;
