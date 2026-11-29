@@ -55,6 +55,8 @@ esp_err_t esp_wifi_scan_start(const wifi_scan_config_t *config, bool block);
 esp_err_t esp_wifi_scan_get_ap_records(uint16_t *number, wifi_ap_record_t *records);
 esp_err_t esp_wifi_clear_ap_list(void);
 esp_err_t esp_wifi_set_config(int interface, wifi_config_t *config);
+esp_err_t esp_wifi_get_config(int interface, wifi_config_t *config);
+esp_err_t esp_wifi_sta_get_ap_info(wifi_ap_record_t *ap);
 esp_err_t esp_wifi_connect(void);
 esp_err_t esp_wifi_disconnect(void);
 

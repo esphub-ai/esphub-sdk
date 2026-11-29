@@ -28,7 +28,6 @@
 #include "esp_heap_caps.h"
 #include "sdkconfig.h"
 #include "eh_priv.h"
-#include "eh_ble.h"
 #include "eh_iot.h"
 
 #define TAG EH_TAG
@@ -37,8 +36,6 @@
 #define CONNECT_TIMEOUT_US (30 * 1000000LL)
 #define BACKOFF_MAX_MS 60000
 #define MAX_OPS 8
-
-eh_config_t g_eh_cfg = EH_CONFIG_DEFAULT();
 
 typedef struct {
     char op[20];
@@ -782,6 +779,7 @@ static void agent_task(void *arg)
                 mqtt_teardown("network down");
             }
         }
+        eh_wifi_learn();
         agent_wait(false);
     }
 }
@@ -806,18 +804,10 @@ static void sntp_task(void *arg)
 
 esp_err_t eh_agent_start(void)
 {
-    return eh_agent_start_with_config(NULL);
-}
-
-esp_err_t eh_agent_start_with_config(const eh_config_t *cfg)
-{
     if (s_started) {
         return ESP_ERR_INVALID_STATE;
     }
     s_started = true;
-    if (cfg) {
-        g_eh_cfg = *cfg;
-    }
 #if CONFIG_EH_LAUNCHER
     ota_transport = xEventGroupCreate();
     if (!ota_transport) return ESP_ERR_NO_MEM;
@@ -835,13 +825,10 @@ esp_err_t eh_agent_start_with_config(const eh_config_t *cfg)
     }
     eh_registry_builtin_cmds();
     s_cfg_ok = load_config();
-    e = eh_net_start(g_eh_cfg.manage_network);
+    e = eh_net_start();
     if (e != ESP_OK) {
         ESP_LOGE(TAG, "network start: %s", esp_err_to_name(e));
     }
-#if CONFIG_EH_BLE_WIFI
-    if (g_eh_cfg.manage_network && e == ESP_OK) eh_ble_init(); /* Launcher-only */
-#endif
     const esp_app_desc_t *d = esp_app_get_description();
     ESP_LOGI(TAG, "agent start: %s %s role=%s boot_id=%s", d->project_name, d->version,
              eh_is_bootloader() ? "bootloader" : "app", s_boot_id);

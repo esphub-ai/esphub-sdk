@@ -17,8 +17,14 @@ int eh_cmd_run(const char *name, const cJSON *argv, char **out_text);
 
 /* ---- network (eh_net.c) ---- */
 void *eh_malloc_large(size_t size);
-esp_err_t eh_net_start(bool manage);
+/* Observe uplinks and load saved networks; never touches the Wi-Fi driver. */
+esp_err_t eh_net_start(void);
 esp_err_t eh_wifi_init(void);
+/* Hand the station between the SDK (true) and the application (false). */
+esp_err_t eh_wifi_set_managed(bool enabled);
+bool eh_wifi_managed(void);
+/* Agent task: save the network an app-owned station joined, if it is new or changed. */
+void eh_wifi_learn(void);
 void eh_wifi_on_started(void);
 void eh_wifi_on_got_ip(void);
 void eh_wifi_on_disconnected(int reason);
@@ -38,7 +44,6 @@ void eh_agent_notify(void);
 esp_err_t eh_console_set(bool enabled);
 int64_t eh_console_deadline(void);
 void eh_console_flush(void);
-extern eh_config_t g_eh_cfg;
 
 static inline bool eh_is_bootloader(void)
 {

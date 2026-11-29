@@ -445,7 +445,8 @@ esp_err_t eh_nvs_erase(const char *key)
 { if (!strcmp(key, EH_KEY_PENDING)) { ++pending_erases; free(pending_install); pending_install = NULL; } return ESP_OK; }
 bool eh_hub_host_valid(const char *hub) { return !strcmp(hub, "hub.test"); }
 bool eh_net_has_ip(void) { return has_ip; }
-esp_err_t eh_net_start(bool manage) { return ESP_OK; }
+esp_err_t eh_net_start(void) { return ESP_OK; }
+void eh_wifi_learn(void) { }
 void eh_registry_builtin_cmds(void) { }
 bool eh_ble_address(char out[18]) { return false; }
 const esp_partition_t *eh_bootloader_partition(void) { return &partition; }

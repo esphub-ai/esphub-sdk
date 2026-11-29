@@ -9,7 +9,7 @@
  */
 #pragma once
 
-#define EH_SDK_VERSION "8.3.0"
+#define EH_SDK_VERSION "9.0.0"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -20,48 +20,53 @@
 extern "C" {
 #endif
 
-typedef struct {
-    /* true (default): the SDK brings up the network itself (Wi-Fi STA from NVS eh/ssid+pass,
-     * falling back to credentials already stored by the Wi-Fi driver; or OpenCores Ethernet
-     * when CONFIG_EH_NET_OPENETH=y). false: the app owns esp_netif/Wi-Fi and the SDK just
-     * waits for an IP address. */
-    bool manage_network;
-} eh_config_t;
-
-#define EH_CONFIG_DEFAULT() { .manage_network = true }
-
-/* Start the SDK with the default network configuration. */
+/* Start the agent: Hub connection, status, events, messages and commands. It never
+ * touches the Wi-Fi driver. The agent connects over whichever uplink (Wi-Fi station,
+ * Ethernet or PPP) obtains an IP address; call eh_manage_wifi() to let the SDK own Wi-Fi.
+ * It initializes NVS (never erasing) and esp_netif, and creates the default event loop if
+ * it does not exist yet: firmware that calls ESP_ERROR_CHECK(esp_event_loop_create_default())
+ * must do so before this call. See docs/porting.md. */
 esp_err_t eh_agent_start(void);
-esp_err_t eh_agent_start_with_config(const eh_config_t *cfg);
 
 /* True while the hub MQTT session is up and our hello has been acknowledged. */
+bool eh_connected(void);
+
 /* Best-effort JSON messages. A successful send only hands the payload to the
  * current session's local queue. reply_to is NULL or a received message ID. */
 bool eh_message_send(const char *json, const char *reply_to);
 /* Non-blocking; returns a heap-owned JSON envelope or NULL. Free after use. */
 char *eh_message_receive(void);
 
-bool eh_connected(void);
-
 /* Reboot into the bootloader and hold it for this boot. Does not return on success. */
 esp_err_t eh_enter_bootloader(void);
 
-/* Transfer the Wi-Fi driver between the SDK station and the application.
- * false waits for SDK radio operations to finish, stops/deinitializes the SDK
- * station and leaves saved credentials intact. The app can then initialize Wi-Fi.
- * Before passing true, stop/deinitialize app-owned Wi-Fi and release its default
- * netifs. true starts the SDK station and resumes the saved-network policy.
- * Call from an application task after agent startup, outside IDF event handlers.
- * Idempotent. Applies to this boot only; choose manage_network at next startup.
- * The Agent and other network transports continue running. */
-esp_err_t eh_wifi_set_managed(bool enabled);
+/* ---- Wi-Fi ------------------------------------------------------------------------- */
+/* Let the SDK own the Wi-Fi station: it initializes the driver and connects to the saved
+ * networks (visible ones strongest first), reconnecting with backoff. Call it after
+ * eh_agent_start() from an application task, before the app initializes Wi-Fi. Idempotent.
+ * Returns ESP_ERR_INVALID_STATE if the agent has not started or the app already owns Wi-Fi.
+ * With CONFIG_EH_NET_OPENETH=y (QEMU) it starts OpenCores Ethernet instead.
+ *
+ * Apps that manage Wi-Fi themselves do not call it. They read the saved networks with
+ * eh_wifi_list(), and the agent remembers the network the app joins, so the bootloader
+ * can reach the Hub for OTA. */
+esp_err_t eh_manage_wifi(void);
 
-/* Queue a Wi-Fi trial on the SDK-managed station. Returns false if the input is
- * invalid, another trial is active, or SDK-managed Wi-Fi is unavailable.
- * The manager saves the network only after it obtains an IP address. */
-bool eh_wifi_join(const char *ssid, const char *password, bool hidden);
-/* "idle", "joining", "saved", "failed", or "unavailable". */
-const char *eh_wifi_join_state(void);
+/* Saved networks, shared with the bootloader. Usable after eh_agent_start(). */
+#define EH_WIFI_MAX 5
+typedef struct {
+    char ssid[33];
+    char password[65]; /* empty for an open network */
+    bool hidden;
+} eh_wifi_config_t;
+/* Copies up to max saved networks into out, most recently used first, and returns how
+ * many are saved. out may be NULL when max is 0. The copies contain passwords. */
+int eh_wifi_list(eh_wifi_config_t *out, int max);
+/* Save a network, or update it and move it to the front. password NULL or "" is open.
+ * The oldest network is dropped beyond EH_WIFI_MAX. */
+esp_err_t eh_wifi_add(const char *ssid, const char *password, bool hidden);
+/* Forget a saved network. ESP_ERR_NOT_FOUND if it is not saved. */
+esp_err_t eh_wifi_remove(const char *ssid);
 
 /* ---- commands ---------------------------------------------------------------------- */
 typedef struct eh_out eh_out_t;

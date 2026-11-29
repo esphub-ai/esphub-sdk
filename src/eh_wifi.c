@@ -1,14 +1,18 @@
-/* Wi-Fi manager for SDK-managed networking (bootloader and apps with manage_network=true).
+/* Wi-Fi manager: saved networks for everyone, the station for the bootloader and apps that call
+ * eh_manage_wifi().
  *
  *  - Remembers up to EH_WIFI_MAX networks in NVS eh/wifis (JSON, most recently used first).
  *  - Connect loop (own task): scan, try saved networks that are visible (strongest first), then
  *    the rest including hidden ones (direct connect by SSID), back off when nothing works, and
  *    wait for a disconnect once online.
  *  - eh_wifi_scan() is serialised with connection attempts through one radio mutex.
+ *  - When the application owns the station, eh_wifi_learn() saves the network it joined so the
+ *    bootloader can reach the Hub with the same credentials.
  *
  * SPDX-License-Identifier: MIT */
 #include <string.h>
 #include <stdlib.h>
+#include <stdatomic.h>
 #include "sdkconfig.h"
 #include "eh_priv.h"
 #include "eh_agent_ext.h"
@@ -49,7 +53,9 @@ static esp_netif_t *s_sta_netif;     /* only set for the SDK-owned driver */
 static bool s_task_created;
 
 static bool managed(void) { return s_ev && (xEventGroupGetBits(s_ev) & EV_MANAGED); }
+bool eh_wifi_managed(void) { return managed(); }
 static _Atomic bool s_online;
+static atomic_bool s_learn_due; /* an app-owned station obtained an IP address */
 static char s_current[33];
 static _Atomic int s_last_reason;
 
@@ -112,6 +118,21 @@ int eh_wifi_count(void)
     return count;
 }
 
+int eh_wifi_list(eh_wifi_config_t *out, int max)
+{
+    if (!s_list_mu) return 0;
+    lock();
+    int count = s_count;
+    for (int i = 0; out && i < count && i < max; i++) {
+        memset(&out[i], 0, sizeof(out[i]));
+        strlcpy(out[i].ssid, s_nets[i].ssid, sizeof(out[i].ssid));
+        strlcpy(out[i].password, s_nets[i].pass, sizeof(out[i].password));
+        out[i].hidden = s_nets[i].hidden;
+    }
+    unlock();
+    return count;
+}
+
 esp_err_t eh_wifi_add(const char *ssid, const char *pass, bool hidden)
 {
     if (!ssid || !ssid[0] || strlen(ssid) > 32 || (pass && strlen(pass) > 64)) {
@@ -150,12 +171,18 @@ esp_err_t eh_wifi_add(const char *ssid, const char *pass, bool hidden)
     return ESP_OK;
 }
 
-esp_err_t eh_wifi_forget(const char *ssid)
+esp_err_t eh_wifi_remove(const char *ssid)
 {
+    if (!ssid) {
+        return ESP_ERR_INVALID_ARG;
+    }
     if (!s_list_mu) {
         return ESP_ERR_INVALID_STATE;
     }
     lock();
+    net_t previous[EH_WIFI_MAX];
+    memcpy(previous, s_nets, sizeof(previous));
+    int previous_count = s_count;
     int w = 0;
     for (int i = 0; i < s_count; i++) {
         if (strcmp(s_nets[i].ssid, ssid) != 0) {
@@ -164,12 +191,15 @@ esp_err_t eh_wifi_forget(const char *ssid)
     }
     bool found = w != s_count;
     s_count = w;
-    if (found) {
-        save_locked();
+    esp_err_t saved = found ? save_locked() : ESP_ERR_NOT_FOUND;
+    if (found && saved != ESP_OK) {
+        memcpy(s_nets, previous, sizeof(previous));
+        s_count = previous_count;
     }
+    mbedtls_platform_zeroize(previous, sizeof(previous));
     unlock();
-    if (!found) {
-        return ESP_ERR_NOT_FOUND;
+    if (saved != ESP_OK) {
+        return saved;
     }
     ESP_LOGI(EH_TAG, "wifi: forgot %s (%d networks left)", ssid, w);
     xEventGroupSetBits(s_ev, EV_RECONF);
@@ -181,13 +211,15 @@ void eh_wifi_saved_json(cJSON *arr)
     if (!s_list_mu) {
         return;
     }
+    char current[33];
+    bool online = eh_wifi_current(current, sizeof(current));
     lock();
     for (int i = 0; i < s_count; i++) {
         cJSON *o = cJSON_CreateObject();
         cJSON_AddStringToObject(o, "ssid", s_nets[i].ssid);
         cJSON_AddBoolToObject(o, "hidden", s_nets[i].hidden);
         cJSON_AddBoolToObject(o, "open", s_nets[i].pass[0] == '\0');
-        cJSON_AddBoolToObject(o, "current", s_online && strcmp(s_current, s_nets[i].ssid) == 0);
+        cJSON_AddBoolToObject(o, "current", online && strcmp(current, s_nets[i].ssid) == 0);
         cJSON_AddItemToArray(arr, o);
     }
     unlock();
@@ -278,6 +310,13 @@ int eh_wifi_scan(eh_ap_t *out, int max, uint32_t timeout_ms)
 bool eh_wifi_current(char *ssid, size_t len)
 {
     if (!s_list_mu) return false;
+    if (!managed()) {
+        wifi_ap_record_t ap;
+        if (esp_wifi_sta_get_ap_info(&ap) != ESP_OK || !ap.ssid[0]) return false;
+        ap.ssid[sizeof(ap.ssid) - 1] = 0;
+        strlcpy(ssid, (const char *)ap.ssid, len);
+        return true;
+    }
     lock();
     bool current = managed() && s_online;
     if (current) strlcpy(ssid, s_current, len);
@@ -287,7 +326,44 @@ bool eh_wifi_current(char *ssid, size_t len)
 
 /* ---- events from eh_net.c ---- */
 void eh_wifi_on_started(void) { if (s_ev) xEventGroupSetBits(s_ev, EV_STARTED); }
-void eh_wifi_on_got_ip(void) { if (managed()) xEventGroupSetBits(s_ev, EV_GOT_IP); }
+void eh_wifi_on_got_ip(void)
+{
+    if (managed()) xEventGroupSetBits(s_ev, EV_GOT_IP);
+    else if (s_list_mu) atomic_store(&s_learn_due, true); /* the caller wakes the agent */
+}
+
+/* The agent task, not the event task: saving needs more stack than the default event loop. */
+void eh_wifi_learn(void)
+{
+    if (!atomic_exchange(&s_learn_due, false) || managed()) return;
+    wifi_config_t wc;
+    wifi_ap_record_t ap;
+    /* Check the association first so an early return never leaves a passphrase copy behind. */
+    if (esp_wifi_sta_get_ap_info(&ap) != ESP_OK || esp_wifi_get_config(WIFI_IF_STA, &wc) != ESP_OK) return;
+    char ssid[33] = "", pass[65] = "";
+    memcpy(ssid, wc.sta.ssid, strnlen((const char *)wc.sta.ssid, sizeof(wc.sta.ssid)));
+    memcpy(pass, wc.sta.password, strnlen((const char *)wc.sta.password, sizeof(wc.sta.password)));
+    mbedtls_platform_zeroize(&wc, sizeof(wc));
+    ap.ssid[sizeof(ap.ssid) - 1] = 0;
+    /* Without a passphrase the bootloader can only join open networks (not Enterprise or OWE). */
+    bool usable = ssid[0] && !strcmp(ssid, (const char *)ap.ssid) && (pass[0] || ap.authmode == WIFI_AUTH_OPEN);
+    bool known = false, hidden = false;
+    if (usable) {
+        lock();
+        for (int i = 0; i < s_count; i++) {
+            if (!strcmp(s_nets[i].ssid, ssid)) {
+                known = !strcmp(s_nets[i].pass, pass);
+                hidden = s_nets[i].hidden;
+                break;
+            }
+        }
+        unlock();
+    }
+    /* Save only new or changed credentials: every write wears flash. */
+    if (usable && !known && eh_wifi_add(ssid, pass, hidden) == ESP_OK)
+        ESP_LOGI(EH_TAG, "wifi: remembered the application's network %s", ssid);
+    mbedtls_platform_zeroize(pass, sizeof(pass));
+}
 void eh_wifi_on_disconnected(int reason)
 {
     s_last_reason = reason;
@@ -620,12 +696,15 @@ esp_err_t eh_wifi_set_managed(bool enabled)
 
 #else /* QEMU / OpenCores Ethernet: no Wi-Fi */
 esp_err_t eh_wifi_set_managed(bool enabled) { return enabled ? ESP_ERR_NOT_SUPPORTED : ESP_OK; }
+bool eh_wifi_managed(void) { return false; }
+void eh_wifi_learn(void) { }
+int eh_wifi_list(eh_wifi_config_t *out, int max) { return 0; }
 bool eh_wifi_join_saved(const char *ssid) { return false; }
 int eh_wifi_count(void) { return 0; }
 bool eh_wifi_join(const char *ssid, const char *pass, bool hidden) { return false; }
 const char *eh_wifi_join_state(void) { return "unavailable"; }
 esp_err_t eh_wifi_add(const char *ssid, const char *pass, bool hidden) { return ESP_ERR_NOT_SUPPORTED; }
-esp_err_t eh_wifi_forget(const char *ssid) { return ESP_ERR_NOT_SUPPORTED; }
+esp_err_t eh_wifi_remove(const char *ssid) { return ESP_ERR_NOT_SUPPORTED; }
 void eh_wifi_saved_json(cJSON *arr) { (void)arr; }
 int eh_wifi_scan(eh_ap_t *out, int max, uint32_t timeout_ms) { return -1; }
 bool eh_wifi_current(char *ssid, size_t len) { return false; }

@@ -65,6 +65,24 @@ esp_err_t esp_wifi_start(void)
 esp_err_t esp_wifi_stop(void) { driver_stops++; return ESP_OK; }
 esp_err_t esp_wifi_deinit(void) { driver_initialized = false; return ESP_OK; }
 
+/* An application-owned station, read by eh_wifi_learn() and eh_wifi_current(). */
+static wifi_config_t app_config;
+static wifi_ap_record_t app_ap;
+static bool app_connected;
+esp_err_t esp_wifi_get_config(int interface, wifi_config_t *config)
+{
+    assert(interface == WIFI_IF_STA);
+    if (!driver_initialized) return ESP_ERR_WIFI_NOT_INIT;
+    *config = app_config;
+    return ESP_OK;
+}
+esp_err_t esp_wifi_sta_get_ap_info(wifi_ap_record_t *record)
+{
+    if (!app_connected) return ESP_FAIL;
+    *record = app_ap;
+    return ESP_OK;
+}
+
 struct fake_mutex { bool held; };
 struct fake_event_group { EventBits_t bits; };
 static struct fake_mutex mutexes[3];
@@ -656,12 +674,120 @@ static void handoff_test(void)
     assert(!strcmp((char *)attempts[1].config.sta.password, "synthetic-pass"));
 }
 
+/* The saved list is usable without ever taking the radio. */
+static void list_test(void)
+{
+    eh_wifi_config_t nets[EH_WIFI_MAX];
+    assert(eh_wifi_list(nets, EH_WIFI_MAX) == 0 && eh_wifi_add("early", "", false) == ESP_ERR_INVALID_STATE);
+    strcpy(stored, "[{\"s\":\"home\",\"p\":\"home-pass\"},{\"s\":\"cafe\",\"p\":\"\",\"h\":true}]");
+    assert(eh_wifi_init() == ESP_OK);
+    memset(nets, 0x5a, sizeof(nets));
+    assert(eh_wifi_list(NULL, 0) == 2);
+    assert(eh_wifi_list(nets, 1) == 2);
+    assert(!strcmp(nets[0].ssid, "home") && !strcmp(nets[0].password, "home-pass") && !nets[0].hidden);
+    assert((unsigned char)nets[1].ssid[0] == 0x5a); /* never writes past max */
+    assert(eh_wifi_list(nets, EH_WIFI_MAX) == 2);
+    assert(!strcmp(nets[1].ssid, "cafe") && !nets[1].password[0] && nets[1].hidden);
+
+    assert(eh_wifi_add("cafe", "new-pass", false) == ESP_OK); /* update moves to the front */
+    assert(eh_wifi_list(nets, EH_WIFI_MAX) == 2);
+    assert(!strcmp(nets[0].ssid, "cafe") && !strcmp(nets[0].password, "new-pass") && !nets[0].hidden);
+    assert_saved(0, "cafe", false);
+    assert_saved(1, "home", false);
+    assert(eh_wifi_add("", "pass", false) == ESP_ERR_INVALID_ARG);
+    for (int i = 0; i < EH_WIFI_MAX; i++) {
+        char ssid[8];
+        snprintf(ssid, sizeof(ssid), "net%d", i);
+        assert(eh_wifi_add(ssid, NULL, false) == ESP_OK);
+    }
+    assert(eh_wifi_list(nets, EH_WIFI_MAX) == EH_WIFI_MAX && !strcmp(nets[0].ssid, "net4"));
+    assert(!strcmp(nets[EH_WIFI_MAX - 1].ssid, "net0")); /* the oldest were dropped */
+
+    assert(eh_wifi_remove("cafe") == ESP_ERR_NOT_FOUND && eh_wifi_remove(NULL) == ESP_ERR_INVALID_ARG);
+    unsigned before = writes;
+    fail_next_save = true;
+    assert(eh_wifi_remove("net2") == ESP_FAIL && eh_wifi_list(NULL, 0) == EH_WIFI_MAX); /* rolled back */
+    assert(eh_wifi_remove("net2") == ESP_OK && eh_wifi_list(nets, EH_WIFI_MAX) == EH_WIFI_MAX - 1);
+    assert(!strcmp(nets[1].ssid, "net3") && !strcmp(nets[2].ssid, "net1") && writes == before + 2);
+    assert(!task && !driver_initialized && !netif_created);
+}
+
+static void app_station(const char *ssid, const char *pass, wifi_auth_mode_t auth)
+{
+    memset(&app_config, 0, sizeof(app_config));
+    memcpy(app_config.sta.ssid, ssid, strlen(ssid));
+    memcpy(app_config.sta.password, pass, strlen(pass));
+    app_ap = ap(ssid, -40, 6, 1, auth);
+    app_connected = true;
+}
+
+static void learned(unsigned saved_writes, int count, const char *first, const char *pass)
+{
+    eh_wifi_on_got_ip();
+    eh_wifi_learn();
+    eh_wifi_config_t nets[EH_WIFI_MAX];
+    assert(writes == saved_writes && eh_wifi_list(nets, EH_WIFI_MAX) == count);
+    assert(!strcmp(nets[0].ssid, first) && !strcmp(nets[0].password, pass));
+}
+
+/* Remember the network an application-owned station joins, for the bootloader. */
+static void learn_test(void)
+{
+    strcpy(stored, "[{\"s\":\"home\",\"p\":\"home-pass\",\"h\":true}]");
+    assert(eh_wifi_init() == ESP_OK);
+    driver_initialized = true; /* the application owns the station */
+    radio_mode = WIFI_MODE_STA;
+    eh_wifi_learn(); /* nothing is due before an IP address */
+    char current[33];
+    assert(!writes && !eh_wifi_current(current, sizeof(current)));
+
+    app_station("home", "home-pass", WIFI_AUTH_WPA2_PSK);
+    learned(0, 1, "home", "home-pass"); /* known credentials never rewrite flash */
+    assert(eh_wifi_current(current, sizeof(current)) && !strcmp(current, "home"));
+    cJSON *saved = cJSON_CreateArray();
+    eh_wifi_saved_json(saved);
+    assert(cJSON_IsTrue(cJSON_GetObjectItem(cJSON_GetArrayItem(saved, 0), "current")));
+    cJSON_Delete(saved);
+
+    app_station("home", "rotated", WIFI_AUTH_WPA2_PSK);
+    learned(1, 1, "home", "rotated");
+    assert_saved(0, "home", true); /* an update keeps the hidden flag */
+    app_station("office", "office-pass", WIFI_AUTH_WPA2_PSK);
+    learned(2, 2, "office", "office-pass");
+    assert_saved(0, "office", false);
+    eh_wifi_learn(); /* once per IP event */
+    assert(writes == 2);
+    const char psk[] = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    app_station("hex", psk, WIFI_AUTH_WPA2_PSK); /* 64 hex digits fill the field without a NUL */
+    learned(3, 3, "hex", psk);
+    app_station("guest", "", WIFI_AUTH_OPEN);
+    learned(4, 4, "guest", "");
+
+    app_station("corp", "", WIFI_AUTH_WPA2_ENTERPRISE); /* no passphrase the bootloader could use */
+    learned(4, 4, "guest", "");
+    app_station("cafe", "cafe-pass", WIFI_AUTH_WPA2_PSK);
+    strlcpy((char *)app_ap.ssid, "elsewhere", sizeof(app_ap.ssid)); /* stale config, another AP */
+    learned(4, 4, "guest", "");
+    app_connected = false; /* the station dropped before the agent ran */
+    learned(4, 4, "guest", "");
+    assert(!task && attempt_count == 0);
+
+    driver_initialized = false; /* app released the driver; the SDK station never learns */
+    assert(eh_wifi_set_managed(true) == ESP_OK);
+    app_station("managed", "managed-pass", WIFI_AUTH_WPA2_PSK);
+    eh_wifi_on_got_ip();
+    eh_wifi_learn();
+    assert(writes == 4 && eh_wifi_list(NULL, 0) == 4);
+}
+
 int main(int argc, char **argv)
 {
     assert(argc == 2);
     for (unsigned i = 0; i < ARRAY_LEN(response_delay); i++) response_delay[i] = 7;
     const char *scenario = argv[1];
     if (!strcmp(scenario, "handoff")) handoff_test();
+    else if (!strcmp(scenario, "list")) list_test();
+    else if (!strcmp(scenario, "learn")) learn_test();
     else if (!strcmp(scenario, "scan")) scan_test();
     else if (!strcmp(scenario, "fresh")) order_test(true);
     else if (!strcmp(scenario, "order")) order_test(false);
