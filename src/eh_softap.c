@@ -87,6 +87,13 @@ static esp_err_t get_page(httpd_req_t *req)
     return httpd_resp_send(req, page, sizeof(page) - 1);
 }
 
+static bool app_installed(void)
+{
+    const esp_partition_t *app = esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_ANY, "app");
+    esp_app_desc_t desc;
+    return app && esp_ota_get_partition_description(app, &desc) == ESP_OK;
+}
+
 static esp_err_t post_api(httpd_req_t *req)
 {
     if (!from_hotspot(req)) return httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, NULL);
@@ -128,13 +135,6 @@ static esp_err_t post_api(httpd_req_t *req)
     esp_err_t e = httpd_resp_sendstr(req, out ? out : "{\"error\":\"out of memory\"}");
     cJSON_free(out);
     return e;
-}
-
-static bool app_installed(void)
-{
-    const esp_partition_t *app = esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_ANY, "app");
-    esp_app_desc_t desc;
-    return app && esp_ota_get_partition_description(app, &desc) == ESP_OK;
 }
 
 /* Operating-system captive-portal probes land here and are sent to the page. */
