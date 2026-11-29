@@ -87,9 +87,9 @@ psa_status_t psa_hash_abort(psa_hash_operation_t *op) { op->active = false; retu
 /* Simulated partitions and flash buffer for ui_apps (8 KiB). */
 static const esp_partition_t s_parts[] = {
     { ESP_PARTITION_TYPE_DATA, 0x02, 0x009000, 0x006000, "nvs", false },
-    { ESP_PARTITION_TYPE_APP,  ESP_PARTITION_SUBTYPE_APP_OTA_0, 0x020000, 0x140000, "launcher_a", false },
-    { ESP_PARTITION_TYPE_APP,  ESP_PARTITION_SUBTYPE_APP_OTA_2, 0x2a0000, 0x700000, "app", false },
-    { ESP_PARTITION_TYPE_DATA, 0x41, 0x9a0000, 0x002000, "ui_apps", false },
+    { ESP_PARTITION_TYPE_APP,  ESP_PARTITION_SUBTYPE_APP_OTA_0, 0x020000, 0x100000, "launcher_a", false },
+    { ESP_PARTITION_TYPE_APP,  ESP_PARTITION_SUBTYPE_APP_OTA_2, 0x220000, 0x700000, "app", false },
+    { ESP_PARTITION_TYPE_DATA, 0x41, 0x920000, 0x002000, "ui_apps", false },
 };
 static uint8_t s_ui_flash[0x2000];
 static int s_erase_calls, s_write_calls, s_reboots, s_pauses, s_resumes, s_ready;
