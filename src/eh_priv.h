@@ -25,6 +25,11 @@ esp_err_t eh_wifi_set_managed(bool enabled);
 bool eh_wifi_managed(void);
 /* Agent task: save the network an app-owned station joined, if it is new or changed. */
 void eh_wifi_learn(void);
+/* Launcher setup hotspot: hold background attempts while a client is connected, and switch the
+ * radio between station and AP+station between attempts. */
+void eh_wifi_hold(bool hold);
+esp_err_t eh_wifi_set_ap(bool on);
+void eh_softap_start(void);
 void eh_wifi_on_started(void);
 void eh_wifi_on_got_ip(void);
 void eh_wifi_on_disconnected(int reason);

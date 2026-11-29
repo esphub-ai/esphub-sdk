@@ -45,6 +45,8 @@ test("native Wi-Fi scan hints and safe fallback", async (t) => {
       ["other-ap", "unpin and discover another AP with the same SSID"],
       ["channel-moved", "unpin and discover the same AP on a changed channel"],
       ["hidden", "retain hidden saved-network fallback after visible failures"],
+      ["hold-join", "run only requested joins while a setup-hotspot client is connected"],
+      ["hold-release", "resume saved networks once the setup-hotspot client leaves"],
       ["unseen", "connect unseen saved SSIDs without inheriting prior pins"],
       ["connect-error", "fall back after immediate connect failure"],
       [

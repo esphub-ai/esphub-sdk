@@ -19,7 +19,7 @@
 extern "C" {
 #endif
 
-/* Public Bluetooth controller address used for provisioning discovery. */
+/* Bluetooth MAC address. The Hub uses it to tie the Launcher and app boots of one device together. */
 bool eh_ble_address(char out[18]);
 
 /* NVS namespace and keys shared between the Launcher and the SDK. */
