@@ -573,6 +573,34 @@ static void manual_test(const char *scenario)
     }
 }
 
+/* A client on the Launcher's setup hotspot: no background scan or attempt, but a requested join
+ * runs, and releasing the hold resumes the saved networks. */
+static void hold_test(bool join)
+{
+    scanned[0] = ap("saved", -40, 6, 1, WIFI_AUTH_WPA2_PSK);
+    scanned_count = 1;
+    air[0] = scanned[0];
+    air[1] = ap("requested", -50, 11, 2, WIFI_AUTH_WPA2_PSK);
+    air_count = 2;
+    init("[{\"s\":\"saved\",\"p\":\"saved-password\"}]");
+    eh_wifi_hold(true);
+    run();
+    assert(attempt_count == 0 && scan_calls == 0);
+    if (join) {
+        assert(eh_wifi_join("requested", "manual-password", false));
+        run();
+        assert(attempt_count == 1 && scan_calls == 0);
+        assert_config(0, "requested", false, 0, 0);
+        assert(!strcmp(eh_wifi_join_state(), "saved"));
+        assert_current("requested");
+    } else {
+        eh_wifi_hold(false);
+        run();
+        assert(attempt_count == 1 && scan_calls == 1);
+        assert_current("saved");
+    }
+}
+
 static void queued_test(void)
 {
     mesh_setup();
@@ -800,6 +828,8 @@ int main(int argc, char **argv)
     else if (!strcmp(scenario, "manual") || !strcmp(scenario, "manual-hidden") ||
              !strcmp(scenario, "manual-failed") || !strcmp(scenario, "save-failed")) manual_test(scenario);
     else if (!strcmp(scenario, "queued")) queued_test();
+    else if (!strcmp(scenario, "hold-join")) hold_test(true);
+    else if (!strcmp(scenario, "hold-release")) hold_test(false);
     else if (!strcmp(scenario, "timeout") || !strcmp(scenario, "budget") ||
              !strcmp(scenario, "budget-wrap") || !strcmp(scenario, "budget-fallback-timeout") ||
              !strcmp(scenario, "budget-last-tick") || !strcmp(scenario, "budget-disc-expired")) budget_test(scenario);

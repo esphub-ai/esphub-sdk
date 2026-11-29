@@ -4,7 +4,7 @@ menu "EspHub agent (esp-bootloader SDK)"
         bool "Build the EspHub Launcher"
         default n
         help
-            Set only by the EspHub Launcher project. Enables its OTA and BLE Wi-Fi paths
+            Set only by the EspHub Launcher project. Enables its OTA and setup-hotspot paths
             in the SDK. Applications leave it off.
 
     config EH_BL_PROFILE
@@ -35,8 +35,8 @@ menu "EspHub agent (esp-bootloader SDK)"
         int "Agent task priority (keep low)"
         default 2
 
-    config EH_BLE_WIFI
+    config EH_SOFTAP_WIFI
         bool
-        default y if EH_LAUNCHER && BT_NIMBLE_ENABLED && !EH_NET_OPENETH
+        default y if EH_LAUNCHER && ESP_WIFI_SOFTAP_SUPPORT && !EH_NET_OPENETH
 
 endmenu

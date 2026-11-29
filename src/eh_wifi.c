@@ -55,6 +55,7 @@ static bool s_task_created;
 static bool managed(void) { return s_ev && (xEventGroupGetBits(s_ev) & EV_MANAGED); }
 bool eh_wifi_managed(void) { return managed(); }
 static _Atomic bool s_online;
+static atomic_bool s_hold; /* a setup-hotspot client is connected: requested joins only */
 static atomic_bool s_learn_due; /* an app-owned station obtained an IP address */
 static char s_current[33];
 static _Atomic int s_last_reason;
@@ -539,13 +540,18 @@ static void wifi_task(void *arg)
             }
             backoff_ms = 2000;
         }
+        if (s_hold) {
+            /* A background attempt would move the setup hotspot off its channel. */
+            xEventGroupWaitBits(s_ev, EV_RECONF, pdTRUE, pdFALSE, portMAX_DELAY);
+            continue;
+        }
         lock();
         int count = s_count;
         net_t nets[EH_WIFI_MAX];
         memcpy(nets, s_nets, sizeof(net_t) * count);
         unlock();
         if (count == 0) {
-            ESP_LOGW(EH_TAG, "no Wi-Fi credentials (provision over USB from the bootloader)");
+            ESP_LOGW(EH_TAG, "no Wi-Fi credentials (set them up from the bootloader over USB or its hotspot)");
             xEventGroupWaitBits(s_ev, EV_RECONF, pdTRUE, pdFALSE, portMAX_DELAY);
             continue;
         }
@@ -661,6 +667,20 @@ static esp_err_t start_station(void)
         esp_err_t cleanup = stop_station();
         if (cleanup != ESP_OK) return cleanup;
     }
+    return err;
+}
+
+void eh_wifi_hold(bool hold)
+{
+    if (atomic_exchange(&s_hold, hold) && !hold && s_ev) xEventGroupSetBits(s_ev, EV_RECONF);
+}
+
+esp_err_t eh_wifi_set_ap(bool on)
+{
+    if (!s_radio_mu || !managed()) return ESP_ERR_INVALID_STATE;
+    xSemaphoreTake(s_radio_mu, portMAX_DELAY); /* between scans and connection attempts */
+    esp_err_t err = esp_wifi_set_mode(on ? WIFI_MODE_APSTA : WIFI_MODE_STA);
+    xSemaphoreGive(s_radio_mu);
     return err;
 }
 

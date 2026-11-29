@@ -17,7 +17,6 @@
 #include "esp_eth_mac_openeth.h"
 #endif
 #include "eh_priv.h"
-#include "eh_ble.h"
 
 /* A station handoff must never clear an independent Ethernet uplink. */
 static _Atomic uint32_t s_sta_ip;
@@ -140,12 +139,8 @@ esp_err_t eh_manage_wifi(void)
     return e;
 #else
     esp_err_t e = eh_wifi_set_managed(true);
-#if CONFIG_EH_BLE_WIFI
-    static bool ble; /* Launcher-only BLE provisioning, started once with the station. */
-    if (e == ESP_OK && !ble) {
-        eh_ble_init();
-        ble = true;
-    }
+#if CONFIG_EH_SOFTAP_WIFI
+    if (e == ESP_OK) eh_softap_start(); /* Launcher-only setup hotspot, started once */
 #endif
     return e;
 #endif

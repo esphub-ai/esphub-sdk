@@ -576,7 +576,7 @@ static void handle_req(const cJSON *root)
             r = run_cmd(n->valuestring, argv, data, err, sizeof(err));
         }
     } else if (strcmp(op, "provision.reset") == 0) {
-        const char *keys[] = {"mqtt_identity", "mqtt_grant", "ble_key", "hub", EH_KEY_TOKEN};
+        const char *keys[] = {"mqtt_identity", "mqtt_grant", "hub", EH_KEY_TOKEN};
         r = eh_nvs_set_str(EH_KEY_WIFIS, "[]");
         for (size_t i = 0; r == ESP_OK && i < sizeof(keys)/sizeof(keys[0]); ++i) {
             r = eh_nvs_erase(keys[i]);
