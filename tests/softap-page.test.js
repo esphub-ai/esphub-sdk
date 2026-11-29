@@ -17,5 +17,5 @@ test("setup hotspot page closes its script and the script parses", () => {
   assert.equal(scripts.length, 1);
   assert.ok(page.trimEnd().endsWith("</script>"));
   assert.doesNotThrow(() => new Function(scripts[0][1]));
-  for (const op of ["wifi.scan", "wifi.join", "wifi.status"]) assert.ok(scripts[0][1].includes(op));
+  for (const op of ["wifi.scan", "wifi.join", "wifi.status", "app.start"]) assert.ok(scripts[0][1].includes(op));
 });

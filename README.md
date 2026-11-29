@@ -36,7 +36,7 @@ memset(nets, 0, sizeof(nets)); // the copies contain passwords
 
 ### Bootloader setup hotspot
 
-When the EspHub Bootloader has no saved network, or has had no Hub session for a minute, it opens an open access point named `EspHub-` plus the last four hex digits of its AP MAC address. Its station keeps trying the saved networks, except while a client that has made a request in the last two minutes is connected, because an attempt on another channel would drop that client. The hotspot closes 10 seconds after the Hub session is up.
+When the EspHub Bootloader has no saved network, or has had no Hub session for a minute, it opens an open access point named `EspHub-` plus the last four hex digits of its AP MAC address. Its station keeps trying the saved networks, except while a client that has made a request in the last two minutes is connected, because an attempt on another channel would drop that client. The hotspot closes once the Hub session has been up for 30 seconds and no client has made a request for 30 seconds. Once the page shows "Online", it offers "Restart into the app" if an app is installed.
 
 A client joins the hotspot and sends the same JSON operations as the USB console to `POST http://192.168.4.1/api`:
 
@@ -44,7 +44,8 @@ A client joins the hotspot and sends the same JSON operations as the USB console
 |---|---|
 | `{"op":"wifi.scan"}` | `{"ssids":[...]}`, strongest first |
 | `{"op":"wifi.join","ssid":"...","password":"..."}` | `{"joining":true}`; use `""` for an open network and add `"hidden":true` for a hidden one |
-| `{"op":"wifi.status"}` | `{"state":"joining"\|"saved"\|"failed"\|"idle","connected":"<ssid>","hub":<bool>}` |
+| `{"op":"wifi.status"}` | `{"state":"joining"\|"saved"\|"failed"\|"idle","connected":"<ssid>","hub":<bool>,"app":<bool>}`; `app` means an app is installed |
+| `{"op":"app.start"}` | `{"restarting":true}`, then the device restarts into the installed app; `{"error":"no bootable app"}` otherwise |
 
 `GET /` serves a page that does the same, and every DNS name resolves to the hotspot, so phones open it as a captive portal. Joining a network on another channel moves the hotspot to that channel, so a client can drop briefly and must rejoin before it reads `wifi.status`. A network is saved only after the device gets an IP address on it.
 

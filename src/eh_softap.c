@@ -2,11 +2,12 @@
  *
  * With no saved network, or after a minute without a Hub session, the Launcher opens an open
  * access point "EspHub-XXXX" next to its station. Clients POST the same JSON operations the USB
- * console takes (wifi.scan, wifi.join, wifi.status) to http://192.168.4.1/api; GET / serves a
+ * console takes (wifi.scan, wifi.join, wifi.status), plus app.start, to http://192.168.4.1/api; GET / serves a
  * small page that does the same, and DNS answers every name with the AP address so phones
  * show it as a captive portal. While a client is connected and has made a request in the last
  * two minutes, the station makes no background attempts (they would move the AP off its
- * channel); requested joins still run. The AP closes shortly after the Hub session is up.
+ * channel); requested joins still run. The AP closes once the Hub
+ * session has been up for 30 seconds and no client has made a request for 30 seconds.
  *
  * SPDX-License-Identifier: MIT */
 #include <stdio.h>
@@ -20,6 +21,7 @@
 #include "esp_log.h"
 #include "esp_mac.h"
 #include "esp_netif.h"
+#include "esp_ota_ops.h"
 #include "esp_wifi.h"
 #include "lwip/sockets.h"
 #include "mbedtls/platform_util.h"
@@ -27,7 +29,7 @@
 #include "eh_priv.h"
 
 #define OFFLINE_MS 60000 /* without a Hub session before the AP opens */
-#define CLOSE_MS 10000   /* Hub session kept before it closes, so clients can read wifi.status */
+#define CLOSE_MS 30000   /* Hub session and client quiet time before it closes */
 #define IDLE_MS 120000   /* a connected client without requests stops holding the station */
 #define BODY_MAX 512
 
@@ -37,14 +39,23 @@ static const char page[] =
     "input,select,button{font:inherit;box-sizing:border-box;width:100%;margin:.3em 0;padding:.5em}</style>"
     "<h3>Connect this device to Wi-Fi</h3><select id=s><option>Scanning...</option></select>"
     "<input id=m placeholder='Other network name'><input id=p type=password placeholder=Password>"
-    "<button id=b>Connect</button><p id=o></p><script>"
-    "const api=b=>fetch('/api',{method:'POST',body:JSON.stringify(b)}).then(r=>r.json());"
-    "api({op:'wifi.scan'}).then(r=>{s.length=0;(r.ssids||[]).forEach(x=>s.add(new Option(x,x)))});"
-    "b.onclick=()=>api({op:'wifi.join',ssid:m.value||s.value,password:p.value}).then(r=>{"
-    "if(r.error)return o.textContent=r.error;o.textContent='Connecting...';const t=setInterval(()=>"
-    "api({op:'wifi.status'}).then(x=>{o.textContent=x.hub?'Online. You can close this page.':"
-    "x.state=='failed'?'Could not join. Check the password.':'Connecting...';if(x.hub||x.state=='failed')"
-    "clearInterval(t)}).catch(()=>o.textContent='Reconnecting to the device hotspot...'),2000)})</script>";
+    "<button id=b>Connect</button><p id=o></p><button id=r hidden>Restart into the app</button><script>"
+    "const api=(b,ms)=>fetch('/api',{method:'POST',body:JSON.stringify(b),signal:AbortSignal.timeout(ms||6000)})"
+    ".then(r=>r.json());"
+    "api({op:'wifi.scan'},25000).then(r=>{s.length=0;(r.ssids||[]).forEach(x=>s.add(new Option(x,x)))})"
+    ".catch(()=>{s.length=0;s.add(new Option('Scan failed; type the name below',''))});"
+    "let t,joined='',lost=0;"
+    "b.onclick=()=>{const n=m.value||s.value;clearInterval(t);o.textContent='Joining '+n+'...';"
+    "api({op:'wifi.join',ssid:n,password:p.value}).then(r=>{if(r.error)return o.textContent=r.error;"
+    "joined='';lost=0;t=setInterval(()=>api({op:'wifi.status'}).then(x=>{lost=0;"
+    "if(x.hub){o.textContent='Online.';r.hidden=!x.app;return clearInterval(t)}"
+    "if(x.state=='failed'){o.textContent='Could not join '+n+'. Check the password.';return clearInterval(t)}"
+    "if(x.state=='saved'){joined=x.connected||n;o.textContent='Joined '+joined+'. Connecting to EspHub...'}})"
+    ".catch(()=>{o.textContent=joined&&++lost>5?'The device joined '+joined+' and closed its hotspot. "
+    "Check the device in EspHub.':'Reconnecting to the device hotspot...'}),2000)})"
+    ".catch(()=>o.textContent='The device did not answer. Rejoin its hotspot and try again.')};"
+    "r.onclick=()=>api({op:'app.start'}).then(x=>{r.hidden=!x.error;"
+    "o.textContent=x.error||'Restarting into the app. You can close this page.'})</script>";
 
 static esp_netif_t *s_netif;
 static httpd_handle_t s_http;
@@ -95,8 +106,21 @@ static esp_err_t post_api(httpd_req_t *req)
     cJSON *request = cJSON_Parse(body);
     mbedtls_platform_zeroize(body, sizeof(body));
     cJSON *reply = cJSON_CreateObject();
-    if (cJSON_IsObject(request)) eh_wifi_setup_command(request, reply);
-    else cJSON_AddStringToObject(reply, "error", "expected a JSON object");
+    const char *op = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(request, "op"));
+    if (!cJSON_IsObject(request)) {
+        cJSON_AddStringToObject(reply, "error", "expected a JSON object");
+    } else if (op && !strcmp(op, "app.start")) {
+        /* Same as the USB console's `app`: verify and select the app, then restart into it. */
+        if (eh_select_app() == ESP_OK) {
+            cJSON_AddBoolToObject(reply, "restarting", true);
+            eh_schedule_reboot(1000);
+        } else {
+            cJSON_AddStringToObject(reply, "error", "no bootable app");
+        }
+    } else {
+        eh_wifi_setup_command(request, reply);
+        if (op && !strcmp(op, "wifi.status")) cJSON_AddBoolToObject(reply, "app", app_installed());
+    }
     cJSON_Delete(request);
     char *out = cJSON_PrintUnformatted(reply);
     cJSON_Delete(reply);
@@ -104,6 +128,13 @@ static esp_err_t post_api(httpd_req_t *req)
     esp_err_t e = httpd_resp_sendstr(req, out ? out : "{\"error\":\"out of memory\"}");
     cJSON_free(out);
     return e;
+}
+
+static bool app_installed(void)
+{
+    const esp_partition_t *app = esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_ANY, "app");
+    esp_app_desc_t desc;
+    return app && esp_ota_get_partition_description(app, &desc) == ESP_OK;
 }
 
 /* Operating-system captive-portal probes land here and are sent to the page. */
@@ -216,7 +247,7 @@ static void hotspot_task(void *arg)
         if (eh_connected()) {
             offline_since = now;
             if (!online_since) online_since = now;
-            if (open && now - online_since >= pdMS_TO_TICKS(CLOSE_MS)) {
+            if (open && now - online_since >= pdMS_TO_TICKS(CLOSE_MS) && now - s_active >= pdMS_TO_TICKS(CLOSE_MS)) {
                 close_hotspot();
                 open = false;
             }
