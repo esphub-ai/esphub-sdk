@@ -511,14 +511,14 @@ static esp_err_t op_reboot(const cJSON *args, cJSON *data, char *err, size_t err
         if (bootloader) {
             esp_err_t e = eh_select_app();
             if (e != ESP_OK) {
-                snprintf(err, errlen, "no bootable app image: %s", esp_err_to_name(e));
+                snprintf(err, errlen, "no bootable app image: " EH_ERR_FMT, EH_ERR_ARG(e));
                 return e;
             }
         }
     } else if (strcmp(target, "bootloader") == 0) {
         esp_err_t e = select_bootloader();
         if (e != ESP_OK) {
-            snprintf(err, errlen, "cannot enter bootloader: %s", esp_err_to_name(e));
+            snprintf(err, errlen, "cannot enter bootloader: " EH_ERR_FMT, EH_ERR_ARG(e));
             return e;
         }
     } else if (strcmp(target, "self") != 0) {
@@ -583,7 +583,7 @@ static void handle_req(const cJSON *root)
         }
         if (r == ESP_OK) r = select_bootloader();
         if (r == ESP_OK) eh_schedule_reboot(500);
-        if (r != ESP_OK) snprintf(err, sizeof(err), "reset failed: %s", esp_err_to_name(r));
+        if (r != ESP_OK) snprintf(err, sizeof(err), "reset failed: " EH_ERR_FMT, EH_ERR_ARG(r));
     } else if (strcmp(op, "reboot") == 0) {
         r = op_reboot(args, data, err, sizeof(err));
     } else if (strcmp(op, "install") == 0 && !eh_is_bootloader()) {
@@ -795,7 +795,7 @@ static void sntp_task(void *arg)
     esp_sntp_config_t c = ESP_NETIF_SNTP_DEFAULT_CONFIG("pool.ntp.org");
     esp_err_t e = esp_netif_sntp_init(&c);
     if (e != ESP_OK) {
-        ESP_LOGW(TAG, "SNTP start failed: %s", esp_err_to_name(e));
+        ESP_LOGW(TAG, "SNTP start failed: " EH_ERR_FMT, EH_ERR_ARG(e));
     }
     vTaskDelete(NULL);
 }
@@ -816,7 +816,7 @@ esp_err_t eh_agent_start(void)
     if (!s_wake) return ESP_ERR_NO_MEM;
     esp_err_t e = eh_nvs_init();
     if (e != ESP_OK) {
-        ESP_LOGE(TAG, "nvs init: %s", esp_err_to_name(e));
+        ESP_LOGE(TAG, "nvs init: " EH_ERR_FMT, EH_ERR_ARG(e));
         return e;
     }
     ensure_queues();
@@ -827,7 +827,7 @@ esp_err_t eh_agent_start(void)
     s_cfg_ok = load_config();
     e = eh_net_start();
     if (e != ESP_OK) {
-        ESP_LOGE(TAG, "network start: %s", esp_err_to_name(e));
+        ESP_LOGE(TAG, "network start: " EH_ERR_FMT, EH_ERR_ARG(e));
     }
     const esp_app_desc_t *d = esp_app_get_description();
     ESP_LOGI(TAG, "agent start: %s %s role=%s boot_id=%s", d->project_name, d->version,

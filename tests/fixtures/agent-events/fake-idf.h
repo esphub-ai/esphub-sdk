@@ -69,9 +69,16 @@ EventBits_t xEventGroupClearBits(EventGroupHandle_t group, EventBits_t bits);
 EventBits_t xEventGroupWaitBits(EventGroupHandle_t group, EventBits_t bits,
                               BaseType_t clear, BaseType_t all, TickType_t ticks);
 
+#ifdef EH_TEST_AGENT_LOGS
+void fake_log(const char *tag, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+#define ESP_LOGI(...) fake_log(__VA_ARGS__)
+#define ESP_LOGW(...) fake_log(__VA_ARGS__)
+#define ESP_LOGE(...) fake_log(__VA_ARGS__)
+#else
 #define ESP_LOGI(...) ((void)0)
 #define ESP_LOGW(...) ((void)0)
 #define ESP_LOGE(...) ((void)0)
+#endif
 int64_t esp_timer_get_time(void);
 uint32_t esp_random(void);
 void esp_restart(void);

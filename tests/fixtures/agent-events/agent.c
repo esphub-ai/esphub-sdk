@@ -2,6 +2,7 @@
 #include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
+#define EH_TEST_AGENT_LOGS 1
 #include "fake-idf.h"
 #include "src/eh_agent.c"
 #include "src/eh_console.c"
@@ -11,6 +12,20 @@ struct fake_semaphore { bool pending; };
 struct fake_event_group { EventBits_t bits; };
 static jmp_buf done;
 static const char *scenario;
+static esp_err_t nvs_error, net_error, write_error, boot_error, sntp_error;
+static unsigned name_calls;
+static char diagnostic_logs[4096];
+static cJSON *diagnostic_response;
+void fake_log(const char *tag, const char *fmt, ...)
+{
+    va_list args;
+    va_start(args, fmt);
+    if (scenario && !strcmp(scenario, "error-diagnostics")) {
+        size_t used = strlen(diagnostic_logs);
+        vsnprintf(diagnostic_logs + used, sizeof(diagnostic_logs) - used, fmt, args);
+    }
+    va_end(args);
+}
 static int64_t clock_us = 1000000, events_cost_us, publish_cost_us, start_cost_us, stop_cost_us;
 static bool has_ip = true, config_valid = true, start_ok = true, in_isr;
 static bool fail_result, fail_event, fail_hello, race_injected;
@@ -372,7 +387,7 @@ void vQueueDelete(QueueHandle_t q) { free(q->items); free(q); }
 BaseType_t xTaskCreate(void (*fn)(void *), const char *name, uint32_t stack, void *arg, UBaseType_t prio, void *handle)
 { if (!strcmp(name, "eh_agent")) { assert(!task_entry); task_entry = fn; } return pdPASS; }
 void vTaskDelay(TickType_t ticks) { clock_us += (int64_t)ticks * portTICK_PERIOD_MS * 1000; }
-void vTaskDelete(void *task) { abort(); }
+void vTaskDelete(void *task) { if (!is("error-diagnostics")) abort(); }
 EventGroupHandle_t xEventGroupCreate(void) { return calloc(1, sizeof(struct fake_event_group)); }
 EventBits_t xEventGroupGetBits(EventGroupHandle_t g) { return g->bits; }
 EventBits_t xEventGroupSetBits(EventGroupHandle_t g, EventBits_t bits) { return g->bits |= bits; }
@@ -393,6 +408,11 @@ cJSON *eh_iot_control(void) { cJSON *frame = control; control = NULL; return fra
 bool eh_iot_publish(cJSON *frame, bool confirm)
 {
     const char *type = cJSON_GetStringValue(cJSON_GetObjectItem(frame, "t")); assert(type);
+    if (is("error-diagnostics")) {
+        assert(confirm && !strcmp(type, "res") && !diagnostic_response);
+        diagnostic_response = cJSON_Duplicate(frame, true);
+        return true;
+    }
     clock_us += publish_cost_us; publish_cost_us = 0;
     if (!strcmp(type, "hello")) {
         ++hellos; assert(confirm);
@@ -434,18 +454,25 @@ void esp_restart(void)
 }
 size_t strlcpy(char *dst, const char *src, size_t n)
 { size_t len = strlen(src); if (n) { size_t copy = len < n - 1 ? len : n - 1; memcpy(dst, src, copy); dst[copy] = 0; } return len; }
-const char *esp_err_to_name(esp_err_t e) { return "fake-error"; }
-esp_err_t eh_nvs_init(void) { return ESP_OK; }
+/* Deliberately no Launcher definition: any name-table dependency fails linking. */
+#if !CONFIG_EH_LAUNCHER
+const char *esp_err_to_name(esp_err_t e)
+{
+    ++name_calls;
+    return e == ESP_FAIL ? "ESP_FAIL" : e == ESP_ERR_NOT_FOUND ? "ESP_ERR_NOT_FOUND" : "UNKNOWN ERROR";
+}
+#endif
+esp_err_t eh_nvs_init(void) { return nvs_error; }
 esp_err_t eh_nvs_get_str(const char *key, char *buf, size_t len)
 { if (!config_valid) return ESP_ERR_NOT_FOUND; strlcpy(buf, !strcmp(key, "hub") ? "hub.test" : "token", len); return ESP_OK; }
 char *eh_nvs_get_str_alloc(const char *key) { return pending_install ? strdup(pending_install) : NULL; }
-esp_err_t eh_nvs_set_str(const char *key, const char *value) { return ESP_OK; }
-esp_err_t eh_nvs_set_u8(const char *key, uint8_t value) { return ESP_OK; }
+esp_err_t eh_nvs_set_str(const char *key, const char *value) { return write_error; }
+esp_err_t eh_nvs_set_u8(const char *key, uint8_t value) { return write_error; }
 esp_err_t eh_nvs_erase(const char *key)
 { if (!strcmp(key, EH_KEY_PENDING)) { ++pending_erases; free(pending_install); pending_install = NULL; } return ESP_OK; }
 bool eh_hub_host_valid(const char *hub) { return !strcmp(hub, "hub.test"); }
 bool eh_net_has_ip(void) { return has_ip; }
-esp_err_t eh_net_start(void) { return ESP_OK; }
+esp_err_t eh_net_start(void) { return net_error; }
 void eh_wifi_learn(void) { }
 void eh_registry_builtin_cmds(void) { }
 bool eh_ble_address(char out[18]) { return false; }
@@ -453,7 +480,7 @@ const esp_partition_t *eh_bootloader_partition(void) { return &partition; }
 const esp_partition_t *esp_ota_get_running_partition(void) { return &partition; }
 const esp_partition_t *esp_ota_get_boot_partition(void) { return &partition; }
 const esp_partition_t *esp_partition_find_first(int type, int subtype, const char *label) { return &partition; }
-esp_err_t esp_ota_set_boot_partition(const esp_partition_t *p) { return ESP_OK; }
+esp_err_t esp_ota_set_boot_partition(const esp_partition_t *p) { return boot_error; }
 const esp_app_desc_t *esp_app_get_description(void) { return &descriptor; }
 esp_err_t esp_ota_get_partition_description(const esp_partition_t *p, esp_app_desc_t *desc) { *desc = descriptor; return ESP_OK; }
 esp_err_t esp_read_mac(uint8_t *mac, esp_mac_type_t type) { memset(mac, 0, 6); return ESP_OK; }
@@ -461,7 +488,7 @@ uint32_t esp_get_free_heap_size(void) { return 100000; }
 size_t heap_caps_get_free_size(unsigned caps) { return 100000; }
 size_t heap_caps_get_largest_free_block(unsigned caps) { return 100000; }
 esp_err_t esp_http_client_set_header(esp_http_client_handle_t c, const char *key, const char *value) { return ESP_OK; }
-esp_err_t esp_netif_sntp_init(const esp_sntp_config_t *config) { return ESP_OK; }
+esp_err_t esp_netif_sntp_init(const esp_sntp_config_t *config) { return sntp_error; }
 const char *eh_reset_reason_str(void) { return "host"; }
 const char *eh_ota_state_str(const esp_partition_t *p) { return "valid"; }
 void eh_hex(const uint8_t *in, size_t n, char *out) { memset(out, '0', n * 2); out[n * 2] = 0; }
@@ -469,9 +496,73 @@ void eh_net_info(cJSON *obj) { }
 cJSON *eh_partitions_json(void) { return cJSON_CreateArray(); }
 int eh_cmd_run(const char *name, const cJSON *argv, char **out) { return -1000; }
 
+static void test_error_diagnostics(void)
+{
+    const esp_err_t errors[] = { ESP_FAIL, ESP_ERR_NOT_FOUND, 0x7abc };
+    for (size_t i = 0; i < sizeof(errors) / sizeof(errors[0]); ++i) {
+        esp_err_t error = errors[i];
+        char code[64], expected[192], err[192] = "";
+#if CONFIG_EH_LAUNCHER
+        snprintf(code, sizeof(code), "0x%x", (unsigned)error);
+#else
+        snprintf(code, sizeof(code), "%s", i == 0 ? "ESP_FAIL" : i == 1 ? "ESP_ERR_NOT_FOUND" : "UNKNOWN ERROR");
+#endif
+        cJSON *args = cJSON_CreateObject(), *data = cJSON_CreateObject();
+#if CONFIG_EH_LAUNCHER
+        cJSON_AddStringToObject(args, "target", "app");
+        boot_error = error;
+        assert(op_reboot(args, data, err, sizeof(err)) == error);
+        snprintf(expected, sizeof(expected), "no bootable app image: %s", code);
+        assert(!strcmp(err, expected));
+        boot_error = ESP_OK;
+#endif
+        cJSON_Delete(args);
+        args = cJSON_Parse("{\"target\":\"bootloader\"}");
+        write_error = error;
+        assert(op_reboot(args, data, err, sizeof(err)) == error);
+        snprintf(expected, sizeof(expected), "cannot enter bootloader: %s", code);
+        assert(!strcmp(err, expected));
+        cJSON_Delete(args);
+        cJSON_Delete(data);
+        cJSON *request = cJSON_Parse("{\"id\":\"diagnostic-test\",\"op\":\"provision.reset\",\"args\":{}}");
+        handle_req(request);
+        cJSON_Delete(request);
+        snprintf(expected, sizeof(expected), "reset failed: %s", code);
+        assert(diagnostic_response && cJSON_GetArraySize(diagnostic_response) == 4);
+        assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(diagnostic_response, "id")), "diagnostic-test"));
+        assert(cJSON_IsFalse(cJSON_GetObjectItem(diagnostic_response, "ok")));
+        assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(diagnostic_response, "error")), expected));
+        cJSON_Delete(diagnostic_response); diagnostic_response = NULL;
+        write_error = ESP_OK;
+
+        s_started = false; nvs_error = error; diagnostic_logs[0] = 0;
+        assert(eh_agent_start() == error);
+        snprintf(expected, sizeof(expected), "nvs init: %s", code);
+        assert(strstr(diagnostic_logs, expected));
+        s_started = false; task_entry = NULL;
+        nvs_error = ESP_OK; net_error = error; diagnostic_logs[0] = 0;
+        assert(eh_agent_start() == ESP_OK);
+        snprintf(expected, sizeof(expected), "network start: %s", code);
+        assert(strstr(diagnostic_logs, expected));
+        net_error = ESP_OK;
+#if CONFIG_EH_LAUNCHER
+        sntp_error = error; diagnostic_logs[0] = 0;
+        sntp_task(NULL);
+        snprintf(expected, sizeof(expected), "SNTP start failed: %s", code);
+        assert(!strcmp(diagnostic_logs, expected));
+#endif
+    }
+#if CONFIG_EH_LAUNCHER
+    assert(name_calls == 0);
+#else
+    assert(name_calls == 12);
+#endif
+}
+
 int main(int argc, char **argv)
 {
     assert(argc == 2); scenario = argv[1];
+    if (is("error-diagnostics")) { test_error_diagnostics(); return 0; }
     if (is("offline-no-ip") || is("boot-ip-wake") || is("offline-reboot") ||
         is("sub-tick-reboot") || is("largest-reboot")) has_ip = false;
     if (is("unconfigured")) config_valid = false;

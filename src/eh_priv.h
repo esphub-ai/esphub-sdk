@@ -10,6 +10,15 @@
 
 #define EH_TAG "esphub"
 
+/* Launcher diagnostics must not pull in ESP-IDF's error-name table. */
+#if CONFIG_EH_LAUNCHER
+#define EH_ERR_FMT "0x%x"
+#define EH_ERR_ARG(error) ((unsigned)(error))
+#else
+#define EH_ERR_FMT "%s"
+#define EH_ERR_ARG(error) esp_err_to_name(error)
+#endif
+
 /* ---- registry (eh_registry.c) ---- */
 void eh_registry_builtin_cmds(void);
 /* Runs a command; returns malloc'd UTF-8 output via *out_text; rc via return. -1000: unknown */
