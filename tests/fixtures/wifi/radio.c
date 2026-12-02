@@ -255,7 +255,16 @@ EventBits_t xEventGroupWaitBits(EventGroupHandle_t group, EventBits_t bits,
     longjmp(task_end, 1); /* At the production loop's quiescent boundary only. */
 }
 
-static void radio_owned(void) { assert(mutexes[1].held && driver_initialized && radio_mode == WIFI_MODE_STA); }
+/* eh_tx_power.c: every started driver gets the transmit power ceiling before it scans or joins. */
+static unsigned tx_power_applies;
+void eh_wifi_apply_tx_power(void) { tx_power_applies++; }
+void eh_tx_power_on_disconnected(void) { }
+
+static void radio_owned(void)
+{
+    assert(mutexes[1].held && driver_initialized && radio_mode == WIFI_MODE_STA);
+    assert(tx_power_applies == driver_starts);
+}
 
 esp_err_t esp_wifi_scan_start(const wifi_scan_config_t *config, bool block)
 {

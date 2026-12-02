@@ -8,6 +8,7 @@
  *  - eh_wifi_scan() is serialised with connection attempts through one radio mutex.
  *  - When the application owns the station, eh_wifi_learn() saves the network it joined so the
  *    bootloader can reach the Hub with the same credentials.
+ *  - Every start and mode change applies the transmit power ceiling (eh_tx_power.c).
  *
  * SPDX-License-Identifier: MIT */
 #include <string.h>
@@ -367,6 +368,7 @@ void eh_wifi_learn(void)
 }
 void eh_wifi_on_disconnected(int reason)
 {
+    eh_tx_power_on_disconnected();
     s_last_reason = reason;
     s_online = false;
     if (s_ev) {
@@ -663,6 +665,7 @@ static esp_err_t start_station(void)
     err = esp_wifi_set_storage(WIFI_STORAGE_RAM);
     if (err == ESP_OK) err = esp_wifi_set_mode(WIFI_MODE_STA);
     if (err == ESP_OK) err = esp_wifi_start();
+    if (err == ESP_OK) eh_wifi_apply_tx_power(); /* before the first scan or association */
     if (err != ESP_OK) {
         esp_err_t cleanup = stop_station();
         if (cleanup != ESP_OK) return cleanup;
@@ -680,6 +683,7 @@ esp_err_t eh_wifi_set_ap(bool on)
     if (!s_radio_mu || !managed()) return ESP_ERR_INVALID_STATE;
     xSemaphoreTake(s_radio_mu, portMAX_DELAY); /* between scans and connection attempts */
     esp_err_t err = esp_wifi_set_mode(on ? WIFI_MODE_APSTA : WIFI_MODE_STA);
+    if (err == ESP_OK) eh_wifi_apply_tx_power();
     xSemaphoreGive(s_radio_mu);
     return err;
 }

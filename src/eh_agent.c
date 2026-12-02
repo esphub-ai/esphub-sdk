@@ -308,6 +308,7 @@ static void hello_fill(cJSON *o)
     cJSON_AddStringToObject(fw, "name", app->project_name);
     cJSON_AddStringToObject(fw, "version", app->version);
     cJSON_AddStringToObject(o, "sdk_version", EH_SDK_VERSION);
+    eh_tx_power_json(o);
 }
 
 static void diagnostics_fill(cJSON *o)
@@ -780,6 +781,7 @@ static void agent_task(void *arg)
             }
         }
         eh_wifi_learn();
+        eh_tx_power_service();
         agent_wait(false);
     }
 }
@@ -824,6 +826,7 @@ esp_err_t eh_agent_start(void)
         snprintf(s_boot_id + 8*i, 9, "%08" PRIx32, esp_random());
     }
     eh_registry_builtin_cmds();
+    eh_tx_power_boot();
     s_cfg_ok = load_config();
     e = eh_net_start();
     if (e != ESP_OK) {

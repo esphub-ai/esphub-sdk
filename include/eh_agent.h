@@ -9,7 +9,7 @@
  */
 #pragma once
 
-#define EH_SDK_VERSION "9.1.1"
+#define EH_SDK_VERSION "9.2.0"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -67,6 +67,10 @@ int eh_wifi_list(eh_wifi_config_t *out, int max);
 esp_err_t eh_wifi_add(const char *ssid, const char *password, bool hidden);
 /* Forget a saved network. ESP_ERR_NOT_FOUND if it is not saved. */
 esp_err_t eh_wifi_remove(const char *ssid);
+/* Apply the device's Wi-Fi transmit power ceiling (8.5 dBm unless the Hub or the `wifi tx_power`
+ * command saved another) to a running driver. The SDK does this for its own station; apps that
+ * manage Wi-Fi call it after esp_wifi_start(). Harmless while the driver is stopped. */
+void eh_wifi_apply_tx_power(void);
 
 /* ---- commands ---------------------------------------------------------------------- */
 typedef struct eh_out eh_out_t;

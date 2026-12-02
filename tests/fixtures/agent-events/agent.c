@@ -474,6 +474,9 @@ bool eh_hub_host_valid(const char *hub) { return !strcmp(hub, "hub.test"); }
 bool eh_net_has_ip(void) { return has_ip; }
 esp_err_t eh_net_start(void) { return net_error; }
 void eh_wifi_learn(void) { }
+void eh_tx_power_boot(void) { }
+void eh_tx_power_service(void) { }
+void eh_tx_power_json(cJSON *obj) { }
 void eh_registry_builtin_cmds(void) { }
 bool eh_ble_address(char out[18]) { return false; }
 const esp_partition_t *eh_bootloader_partition(void) { return &partition; }

@@ -10,7 +10,7 @@ if(CONFIG_EH_SOFTAP_WIFI)
     set(softap_source "src/eh_softap.c")
 endif()
 idf_component_register(
-    SRCS ${softap_source} "src/eh_agent.c" "src/eh_console.c" "src/eh_hub.c" "src/eh_iot.c" "src/eh_registry.c" "src/eh_net.c" "src/eh_wifi.c" "src/eh_wifi_setup.c" "src/eh_util.c"
+    SRCS ${softap_source} "src/eh_agent.c" "src/eh_console.c" "src/eh_hub.c" "src/eh_iot.c" "src/eh_registry.c" "src/eh_net.c" "src/eh_wifi.c" "src/eh_tx_power.c" "src/eh_wifi_setup.c" "src/eh_util.c"
     INCLUDE_DIRS "include"
     PRIV_INCLUDE_DIRS "src"
     REQUIRES esp_partition esp_http_client ${json_component} esp_event

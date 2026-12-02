@@ -1,0 +1,4 @@
+#pragma once
+#define CONFIG_EH_NET_OPENETH 0
+#define CONFIG_EH_LAUNCHER 0
+#define CONFIG_EH_WIFI_TX_POWER_DEFAULT 34
