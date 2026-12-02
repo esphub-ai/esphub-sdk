@@ -87,7 +87,7 @@ void eh_event(const char *name, const char *json);
 
 /* ---- reverse HTTP tunnel ------------------------------------------------------------- */
 /* Expose a local HTTP port (e.g. esp_http_server on 127.0.0.1:80) through EspHub's
- * owner-only Cloudflare Worker reverse tunnel (https://<device-slug>.esphub.io).
+ * owner-only Cloudflare Worker reverse tunnel (https://<device-slug>.esphub.sh).
  *
  * On-demand wake-to-tunnel: while idle no WebSocket/TLS session is held open so sleep
  * is unaffected. All stream buffers and task resources are pre-allocated up front in
