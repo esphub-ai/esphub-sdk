@@ -203,7 +203,12 @@ int main(int argc, char **argv)
         cJSON_AddStringToObject(args, "label", "ui_apps");
         cJSON_AddStringToObject(args, "sha256", digest);
         cJSON_AddNumberToObject(args, "image_size", sizeof(payload));
-        assert(eh_install_op(args, NULL, err, sizeof(err)) == ESP_OK);
+        cJSON *ack = cJSON_CreateObject();
+        assert(eh_install_op(args, ack, err, sizeof(err)) == ESP_OK);
+        assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(ack, "kind")), "partition"));
+        assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(ack, "transfer_id")), tid));
+        assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(ack, "label")), "ui_apps"));
+        cJSON_Delete(ack);
         assert(!s_running);
         assert(s_reboots == 0);
         assert(s_pauses == 1 && s_resumes == 1);

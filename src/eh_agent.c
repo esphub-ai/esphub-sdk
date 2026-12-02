@@ -357,7 +357,8 @@ static bool send_text(const char *s, size_t len)
     const char *id = cJSON_GetStringValue(cJSON_GetObjectItem(frame, "id"));
     const char *t = cJSON_GetStringValue(cJSON_GetObjectItem(frame, "t"));
     const char *name = cJSON_GetStringValue(cJSON_GetObjectItem(frame, "name"));
-    bool final = name && (!strcmp(name, "install.done") || !strcmp(name, "install.failed"));
+    bool final = name && (!strcmp(name, "install.received") || !strcmp(name, "install.done") ||
+                          !strcmp(name, "install.failed"));
     bool result = t && !strcmp(t, "res");
     bool confirm = result || final || (t && !strcmp(t, "hello"));
     bool best_effort = t && !strcmp(t, "message");
@@ -465,6 +466,20 @@ static void send_res(const cJSON *id, bool ok, cJSON *data, const char *err)
     }
 }
 
+static void send_event_now(const char *name, cJSON *data)
+{
+    cJSON *o = cJSON_CreateObject();
+    cJSON_AddStringToObject(o, "t", "event");
+    cJSON_AddStringToObject(o, "name", name);
+    cJSON_AddItemToObject(o, "data", data ? data : cJSON_CreateObject());
+    char *s = cJSON_PrintUnformatted(o);
+    cJSON_Delete(o);
+    if (s) {
+        send_text(s, strlen(s));
+        free(s);
+    }
+}
+
 static esp_err_t run_cmd(const char *name, const cJSON *argv, cJSON *data, char *err, size_t errlen)
 {
     char *out = NULL;
@@ -544,7 +559,7 @@ static void handle_req(const cJSON *root)
         if (strcmp(s_ops[i].op, op) == 0) {
             r = s_ops[i].fn(args, data, err, sizeof(err));
             if (r == ESP_OK && !strcmp(op, "install"))
-                cJSON_Delete(data);
+                send_event_now("install.received", data);
             else
                 send_res(id, r == ESP_OK, data, err);
             return;
