@@ -41,7 +41,7 @@ menu "EspHub agent (esp-bootloader SDK)"
         default 34
         help
             Used when NVS eh/txq is unset. 34 is 8.5 dBm. Full power (80) makes boards with a weak
-            3.3 V regulator reset while they associate. The Hub's wifi_set_tx_power tool and the
+            3.3 V regulator reset while they associate. The Hub's wifi_tx_power tool and the
             `wifi tx_power` console command change the ceiling per device.
 
     config EH_SOFTAP_WIFI
