@@ -154,6 +154,15 @@ esp_err_t eh_hub_http_base(char *buf, size_t len)
     return written >= 0 && (size_t)written < len ? ESP_OK : ESP_ERR_INVALID_SIZE;
 }
 
+esp_err_t eh_hub_host(char *buf, size_t len)
+{
+    if (!s_hub[0]) return ESP_ERR_INVALID_STATE;
+    size_t n = strlen(s_hub);
+    if (n + 1 > len) return ESP_ERR_INVALID_SIZE;
+    memcpy(buf, s_hub, n + 1);
+    return ESP_OK;
+}
+
 void eh_http_apply_auth(esp_http_client_handle_t client)
 {
     char h[sizeof(s_tok) + 8];
@@ -325,6 +334,7 @@ static void hello_fill(cJSON *o)
     if (run) cJSON_AddStringToObject(o, "partition", run->label);
     cJSON_AddStringToObject(o, "sdk_version", EH_SDK_VERSION);
     eh_tx_power_json(o);
+    eh_tunnel_hello_json(o);
     if (s_layout_provider) {
         cJSON *layout = s_layout_provider();
         if (layout) cJSON_AddItemToObject(o, "layout", layout);
@@ -716,6 +726,17 @@ static void service_control(void)
 {
     cJSON *frame = eh_iot_control();
     if (!frame) return;
+    const cJSON *tunnel = cJSON_GetObjectItemCaseSensitive(frame, "tunnel");
+    if (cJSON_IsObject(tunnel)) {
+        const char *tok = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(tunnel, "token"));
+        const char *path = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(tunnel, "path"));
+        if (tok && *tok && path && path[0] == '/') {
+            eh_tunnel_wake(tok, path);
+        }
+        cJSON_Delete(frame);
+        eh_agent_notify();
+        return;
+    }
     const cJSON *message = cJSON_GetObjectItemCaseSensitive(frame, "message");
     if (cJSON_IsObject(message) && s_message_rx) {
         const char *id = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(message, "id"));
@@ -792,6 +813,7 @@ static void agent_task(void *arg)
         }
 #endif
         if (s_iot_started && !eh_net_has_ip()) {
+            eh_tunnel_on_network_down();
             mqtt_teardown("network down");
         }
         if (s_mqtt_broken && s_iot_started) {

@@ -105,6 +105,7 @@ void app_main(void)
     CHECK(eh_nvs_init() == ESP_OK);
     CHECK(eh_nvs_set_str("hub", "qemu.invalid") == ESP_OK);
     CHECK(eh_nvs_set_str(EH_KEY_TOKEN, "eh_dev_qemu_dummy_not_a_credential") == ESP_OK);
+    CHECK(eh_tunnel_enable(NULL) == ESP_ERR_NOT_SUPPORTED);
     CHECK(eh_cmd_register("qemu.probe", "simulator probe", probe_command) == ESP_OK);
     CHECK(eh_agent_start() == ESP_OK);
 
