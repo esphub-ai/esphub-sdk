@@ -106,6 +106,7 @@ for (const ota of [false, true]) {
             "ota-pause-resume",
             "ota-paused-reboot",
             "ota-result-wake",
+            "ota-install-received",
           ]
         : scenarios;
       for (const name of cases) {

@@ -453,6 +453,11 @@ esp_err_t eh_install_op(const cJSON *args, cJSON *data, char *err, size_t errlen
         snprintf(err, errlen, "Cannot persist pending update");
         return saved;
     }
+    if (data) {
+        cJSON_AddStringToObject(data, "kind", in->kind);
+        cJSON_AddStringToObject(data, "transfer_id", in->id);
+        if (in->label[0]) cJSON_AddStringToObject(data, "label", in->label);
+    }
     eh_set_install_state("queued");
     if (!start_task(in)) {
         free(in);
