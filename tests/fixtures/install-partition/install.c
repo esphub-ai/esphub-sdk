@@ -154,6 +154,7 @@ void eh_resume_mqtt(void) { s_resumes++; }
 void eh_install_result_ready(void) { s_ready++; }
 void eh_set_install_state(const char *s) {}
 void eh_schedule_reboot(uint32_t ms) { s_reboots++; }
+const char *eh_current_command_id(void) { return ""; }
 esp_err_t eh_nvs_set_str(const char *k, const char *v)
 {
     if (!strcmp(k, EH_KEY_PENDING)) { free(s_pending); s_pending = strdup(v); }
@@ -206,7 +207,7 @@ int main(int argc, char **argv)
         cJSON *ack = cJSON_CreateObject();
         assert(eh_install_op(args, ack, err, sizeof(err)) == ESP_OK);
         assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(ack, "kind")), "partition"));
-        assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(ack, "transfer_id")), tid));
+        assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(ack, "command_id")), tid));
         assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(ack, "label")), "ui_apps"));
         cJSON_Delete(ack);
         assert(!s_running);
@@ -218,6 +219,7 @@ int main(int argc, char **argv)
         assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(res, "name")), "install.done"));
         assert(!cJSON_GetObjectItem(res, "target"));
         cJSON *d = cJSON_GetObjectItem(res, "data");
+        assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(d, "command_id")), tid));
         assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(d, "label")), "ui_apps"));
         assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(d, "sha256")), digest));
         assert(cJSON_GetObjectItem(d, "bytes")->valueint == (int)sizeof(payload));

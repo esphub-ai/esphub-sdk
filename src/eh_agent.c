@@ -97,6 +97,7 @@ static bool s_started, s_cfg_ok;
 static char s_hub[EH_HUB_HOST_MAX + 1], s_tok[96];
 static op_t s_ops[MAX_OPS];
 static int s_nops;
+static eh_layout_provider_t s_layout_provider;
 static uint32_t s_events_dropped;
 
 static portMUX_TYPE s_rmux = portMUX_INITIALIZER_UNLOCKED;
@@ -195,6 +196,16 @@ esp_err_t eh_op_register(const char *op, eh_op_handler_t handler)
     s_ops[s_nops].fn = handler;
     s_nops++;
     return ESP_OK;
+}
+
+const char *eh_current_command_id(void)
+{
+    return s_inflight_id;
+}
+
+void eh_set_layout_provider(eh_layout_provider_t provider)
+{
+    s_layout_provider = provider;
 }
 
 static bool txq_post(char *frame, unsigned session)
@@ -304,18 +315,25 @@ static void hello_fill(cJSON *o)
     if (bootloader && esp_ota_get_partition_description(bootloader, &desc) == ESP_OK)
         cJSON_AddStringToObject(o, "bootloader_version", desc.version);
     const esp_app_desc_t *app = esp_app_get_description();
+    char sha[65];
+    eh_hex(app->app_elf_sha256, 32, sha);
     cJSON *fw = cJSON_AddObjectToObject(o, "fw");
     cJSON_AddStringToObject(fw, "name", app->project_name);
     cJSON_AddStringToObject(fw, "version", app->version);
+    cJSON_AddStringToObject(fw, "sha256", sha);
+    const esp_partition_t *run = esp_ota_get_running_partition();
+    if (run) cJSON_AddStringToObject(o, "partition", run->label);
     cJSON_AddStringToObject(o, "sdk_version", EH_SDK_VERSION);
     eh_tx_power_json(o);
+    if (s_layout_provider) {
+        cJSON *layout = s_layout_provider();
+        if (layout) cJSON_AddItemToObject(o, "layout", layout);
+    }
 }
 
 static void diagnostics_fill(cJSON *o)
 {
     const esp_app_desc_t *d = esp_app_get_description();
-    char sha[65];
-    eh_hex(d->app_elf_sha256, 32, sha);
     const esp_partition_t *run = esp_ota_get_running_partition();
 #if CONFIG_EH_LAUNCHER
     cJSON_AddStringToObject(o, "image_profile", image_profile);
@@ -323,8 +341,13 @@ static void diagnostics_fill(cJSON *o)
 #endif
     cJSON *fw = cJSON_GetObjectItem(o, "fw");
     cJSON_AddStringToObject(fw, "idf", d->idf_ver);
-    cJSON_AddStringToObject(fw, "sha256", sha);
-    cJSON_AddStringToObject(o, "partition", run ? run->label : "");
+    if (!cJSON_GetObjectItem(fw, "sha256")) {
+        char sha[65];
+        eh_hex(d->app_elf_sha256, 32, sha);
+        cJSON_AddStringToObject(fw, "sha256", sha);
+    }
+    if (!cJSON_GetObjectItem(o, "partition"))
+        cJSON_AddStringToObject(o, "partition", run ? run->label : "");
     cJSON_AddStringToObject(o, "ota_state", run ? eh_ota_state_str(run) : "");
     cJSON_AddStringToObject(o, "chip", CONFIG_IDF_TARGET);
     cJSON_AddStringToObject(o, "reset_reason", eh_reset_reason_str());
@@ -412,16 +435,74 @@ static void mqtt_teardown(const char *why)
     ESP_LOGI(TAG, "reconnect in %" PRIu32 " ms", delay);
 }
 
+static cJSON *pending_install_json(bool *has_pending, bool *defer_reboot)
+{
+    *has_pending = false;
+    *defer_reboot = false;
+    char *saved = eh_nvs_get_str_alloc(EH_KEY_PENDING);
+    if (!saved) return NULL;
+    cJSON *frame = cJSON_Parse(saved);
+    free(saved);
+    if (!cJSON_IsObject(frame) || !cJSON_IsString(cJSON_GetObjectItem(frame, "t"))) {
+        cJSON_Delete(frame);
+        return NULL;
+    }
+    const char *name = cJSON_GetStringValue(cJSON_GetObjectItem(frame, "name"));
+    bool ok = name && !strcmp(name, "install.done");
+    const char *label = cJSON_GetStringValue(cJSON_GetObjectItem(frame, "target"));
+    const esp_partition_t *run = esp_ota_get_running_partition();
+    cJSON *data = cJSON_DetachItemFromObject(frame, "data");
+    cJSON_Delete(frame);
+    if (!cJSON_IsObject(data)) {
+        cJSON_Delete(data);
+        data = cJSON_CreateObject();
+    }
+    if (label && run && strcmp(label, run->label)) {
+#if CONFIG_EH_LAUNCHER
+        const esp_partition_t *selected = esp_ota_get_boot_partition();
+        if (selected && !strcmp(selected->label, label)) {
+            eh_schedule_reboot(300);
+            cJSON_Delete(data);
+            *defer_reboot = true;
+            return NULL;
+        }
+#endif
+        ok = false;
+        if (!cJSON_GetObjectItem(data, "error"))
+            cJSON_AddStringToObject(data, "error", "Boot selection did not take effect");
+    }
+    if (!cJSON_GetObjectItem(data, "command_id")) {
+        const char *tid = cJSON_GetStringValue(cJSON_GetObjectItem(data, "transfer_id"));
+        if (tid) cJSON_AddStringToObject(data, "command_id", tid);
+    }
+    cJSON_DeleteItemFromObject(data, "transfer_id");
+    cJSON_DeleteItemFromObject(data, "ok");
+    cJSON_AddBoolToObject(data, "ok", ok);
+    *has_pending = true;
+    return data;
+}
+
 static bool send_hello(void)
 {
+#if CONFIG_EH_LAUNCHER
+    atomic_store(&s_result_due, false);
+#endif
+    bool has_pending = false, defer_reboot = false;
+    cJSON *install = pending_install_json(&has_pending, &defer_reboot);
+    if (defer_reboot) return false;
     cJSON *o = cJSON_CreateObject();
     cJSON_AddStringToObject(o, "t", "hello");
     hello_fill(o);
+    if (install) cJSON_AddItemToObject(o, "install", install);
     char *s = cJSON_PrintUnformatted(o);
     cJSON_Delete(o);
     if (s) {
         bool ok = send_text(s, strlen(s));
         free(s);
+        if (ok && has_pending && eh_nvs_erase(EH_KEY_PENDING) != ESP_OK) {
+            s_mqtt_broken = true;
+            return false;
+        }
         return ok;
     }
     return false;
@@ -622,39 +703,6 @@ esp_err_t eh_enter_bootloader(void)
     return ESP_OK;
 }
 
-// Called after hello in either role. A completed OTA may have switched slots
-// before the old boot had a chance to reconnect.
-static bool report_install_result(void)
-{
-    char *saved = eh_nvs_get_str_alloc(EH_KEY_PENDING);
-    if (!saved) return true;
-    cJSON *frame = cJSON_Parse(saved);
-    free(saved);
-    bool ok = true;
-    if (cJSON_IsString(cJSON_GetObjectItem(frame, "t"))) {
-        const char *label = cJSON_GetStringValue(cJSON_GetObjectItem(frame, "target"));
-        const esp_partition_t *run = esp_ota_get_running_partition();
-        if (label && strcmp(label, run->label)) {
-#if CONFIG_EH_LAUNCHER
-            // Boot selection succeeded and the installer's reboot is still pending.
-            const esp_partition_t *selected = esp_ota_get_boot_partition();
-            if (selected && !strcmp(selected->label, label)) {
-                eh_schedule_reboot(300);
-                cJSON_Delete(frame);
-                return false;
-            }
-#endif
-            cJSON_ReplaceItemInObject(frame, "name", cJSON_CreateString("install.failed"));
-            cJSON_AddStringToObject(cJSON_GetObjectItem(frame, "data"), "error", "Boot selection did not take effect");
-        }
-        cJSON_DeleteItemFromObject(frame, "target");
-        ok = eh_iot_publish(frame, true) && eh_nvs_erase(EH_KEY_PENDING) == ESP_OK;
-        if (!ok) s_mqtt_broken = true;
-    }
-    cJSON_Delete(frame);
-    return ok;
-}
-
 static void do_reboot(void)
 {
     ESP_LOGW(TAG, "rebooting");
@@ -756,14 +804,10 @@ static void agent_task(void *arg)
             else if (events & IOT_SUBSCRIBED) {
                 s_up_since_us = now_us();
                 s_mqtt_up = true;
-                if (send_hello()) {
-                    s_hello_acked = report_install_result();
-                    if (s_hello_acked) {
-                        if (++s_message_generation == 0) ++s_message_generation;
-                        atomic_store(&s_message_session, s_message_generation);
-                    }
-                } else {
-                    s_mqtt_broken = true;
+                s_hello_acked = send_hello();
+                if (s_hello_acked) {
+                    if (++s_message_generation == 0) ++s_message_generation;
+                    atomic_store(&s_message_session, s_message_generation);
                 }
             }
         }
@@ -782,7 +826,7 @@ static void agent_task(void *arg)
         } else {
             drain_txq();
 #if CONFIG_EH_LAUNCHER
-            if (s_hello_acked && atomic_exchange(&s_result_due, false) && !report_install_result()) {
+            if (s_hello_acked && atomic_exchange(&s_result_due, false) && !send_hello()) {
                 s_hello_acked = false;
                 atomic_store(&s_message_session, 0);
             }

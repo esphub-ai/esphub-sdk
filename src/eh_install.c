@@ -74,7 +74,12 @@ static esp_err_t parse_args(const cJSON *a, inst_t **out, char *err, size_t n)
 {
     const char *kind = cJSON_GetStringValue(cJSON_GetObjectItem(a, "kind"));
     const char *url = cJSON_GetStringValue(cJSON_GetObjectItem(a, "url"));
-    const char *id = cJSON_GetStringValue(cJSON_GetObjectItem(a, "transfer_id"));
+    const char *id = cJSON_GetStringValue(cJSON_GetObjectItem(a, "command_id"));
+    if (!id || strlen(id) != 36) {
+        const char *cur = eh_current_command_id();
+        if (cur && strlen(cur) == 36) id = cur;
+    }
+    if (!id || strlen(id) != 36) id = cJSON_GetStringValue(cJSON_GetObjectItem(a, "transfer_id"));
     if (!kind || (strcmp(kind, "bootloader") && strcmp(kind, "app") && strcmp(kind, "partition"))) {
         snprintf(err, n, "Expected bootloader, app, or partition");
         return ESP_ERR_INVALID_ARG;
@@ -84,7 +89,7 @@ static esp_err_t parse_args(const cJSON *a, inst_t **out, char *err, size_t n)
         return ESP_ERR_INVALID_ARG;
     }
     if (!id || strlen(id) != 36) {
-        snprintf(err, n, "Invalid transfer ID");
+        snprintf(err, n, "Invalid command ID");
         return ESP_ERR_INVALID_ARG;
     }
     bool is_part = !strcmp(kind, "partition");
@@ -141,7 +146,7 @@ static cJSON *receipt(const inst_t *in)
 {
     cJSON *d = cJSON_CreateObject();
     if (!d || !cJSON_AddStringToObject(d, "kind", in->kind) ||
-        !cJSON_AddStringToObject(d, "transfer_id", in->id) ||
+        !cJSON_AddStringToObject(d, "command_id", in->id) ||
         (in->label[0] && !cJSON_AddStringToObject(d, "label", in->label))) {
         cJSON_Delete(d);
         return NULL;
@@ -455,7 +460,7 @@ esp_err_t eh_install_op(const cJSON *args, cJSON *data, char *err, size_t errlen
     }
     if (data) {
         cJSON_AddStringToObject(data, "kind", in->kind);
-        cJSON_AddStringToObject(data, "transfer_id", in->id);
+        cJSON_AddStringToObject(data, "command_id", in->id);
         if (in->label[0]) cJSON_AddStringToObject(data, "label", in->label);
     }
     eh_set_install_state("queued");
@@ -485,11 +490,12 @@ void eh_install_reconcile_boot(void)
         }
     } else if (cJSON_IsObject(marker) && !cJSON_GetObjectItem(marker, "t")) {
         const char *kind = cJSON_GetStringValue(cJSON_GetObjectItem(marker, "kind"));
-        const char *id = cJSON_GetStringValue(cJSON_GetObjectItem(marker, "transfer_id"));
+        const char *id = cJSON_GetStringValue(cJSON_GetObjectItem(marker, "command_id"));
+        if (!id) id = cJSON_GetStringValue(cJSON_GetObjectItem(marker, "transfer_id"));
         const char *label = cJSON_GetStringValue(cJSON_GetObjectItem(marker, "label"));
         cJSON *data = cJSON_CreateObject();
         if (kind && id && cJSON_AddStringToObject(data, "kind", kind) &&
-            cJSON_AddStringToObject(data, "transfer_id", id) &&
+            cJSON_AddStringToObject(data, "command_id", id) &&
             (!label || cJSON_AddStringToObject(data, "label", label)) &&
             cJSON_AddStringToObject(data, "error", "Installation interrupted")) {
             save_result("install.failed", data, NULL);

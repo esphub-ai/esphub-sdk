@@ -7,6 +7,7 @@ import { join, resolve } from "node:path";
 const scenarios = [
   "error-diagnostics",
   "idle-online",
+  "hello-layout",
   "console-capture",
   "console-fragments",
   "offline-no-ip",
