@@ -35,6 +35,15 @@ menu "EspHub agent (esp-bootloader SDK)"
         int "Agent task priority (keep low)"
         default 2
 
+    config EH_WIFI_TX_POWER_DEFAULT
+        int "Default Wi-Fi transmit power ceiling (0.25 dBm steps)"
+        range 8 84
+        default 34
+        help
+            Used when NVS eh/txq is unset. 34 is 8.5 dBm. Full power (80) makes boards with a weak
+            3.3 V regulator reset while they associate. The Hub's wifi_set_tx_power tool and the
+            `wifi tx_power` console command change the ceiling per device.
+
     config EH_SOFTAP_WIFI
         bool
         default y if EH_LAUNCHER && ESP_WIFI_SOFTAP_SUPPORT && !EH_NET_OPENETH

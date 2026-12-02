@@ -206,7 +206,8 @@ static int cmd_wifi(int argc, char **argv, eh_out_t *out)
         eh_outf(out, e == ESP_OK ? "forgot %s\n" : "%s is not saved\n", argv[2]);
         return e == ESP_OK ? 0 : 1;
     }
-    eh_outf(out, "usage: wifi [list | scan | add <ssid> [pass] [hidden] | forget <ssid>]\n");
+    if (strcmp(argv[1], "tx_power") == 0) return eh_tx_power_cmd(argc - 2, argv + 2, out);
+    eh_outf(out, "usage: wifi [list | scan | add <ssid> [pass] [hidden] | forget <ssid> | tx_power [<dBm> | default]]\n");
     return 1;
 }
 
@@ -225,5 +226,5 @@ void eh_registry_builtin_cmds(void)
     builtin("help", "list commands", cmd_help);
     builtin("version", "firmware version and running partition", cmd_version);
     builtin("heap", "heap statistics", cmd_heap);
-    builtin("wifi", "wifi [list|scan|add <ssid> [pass] [hidden]|forget <ssid>]: status and saved networks", cmd_wifi);
+    builtin("wifi", "wifi [list|scan|add <ssid> [pass] [hidden]|forget <ssid>|tx_power [<dBm>|default]]: status, saved networks and transmit power", cmd_wifi);
 }

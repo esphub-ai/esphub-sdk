@@ -29,6 +29,8 @@ bool eh_ble_address(char out[18]);
 #define EH_KEY_HOLD        "hold"       /* u8: one-shot "stay in bootloader on next boot" (extension) */
 #define EH_KEY_WIFIS       "wifis"      /* str: saved Wi-Fi networks, JSON, most recent first */
 #define EH_KEY_TOKEN       "tok"        /* str: hub device token eh_dev_... (HTTPS bearer) */
+#define EH_KEY_TX_POWER    "txq"        /* u8: Wi-Fi transmit power ceiling, 0.25 dBm (8-84); unset: 8.5 dBm */
+#define EH_KEY_TX_TRIAL    "txt"        /* u8: transmit power on trial until the Hub session holds 60 s */
 
 /* Verify the app image and select its partition for the next boot. */
 esp_err_t eh_select_app(void);

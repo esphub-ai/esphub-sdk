@@ -45,6 +45,16 @@ void eh_wifi_on_disconnected(int reason);
 void eh_net_info(cJSON *obj); /* adds ip, rssi */
 int eh_net_describe(char *buf, size_t len);
 
+/* ---- Wi-Fi transmit power ceiling (eh_tx_power.c) ---- */
+/* Load the saved ceiling and restore the previous one if a trial was cut short by a restart. */
+void eh_tx_power_boot(void);
+void eh_tx_power_on_disconnected(void);
+/* Agent task: keep or undo a trial whose 60 s have passed. */
+void eh_tx_power_service(void);
+void eh_tx_power_json(cJSON *obj); /* adds tx_power */
+/* `wifi tx_power [<dBm> | default]`, with argv after "tx_power". */
+int eh_tx_power_cmd(int argc, char **argv, eh_out_t *out);
+
 /* ---- util (eh_util.c) ---- */
 void eh_utf8_sanitize(char *s);
 const char *eh_reset_reason_str(void);
