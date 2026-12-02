@@ -226,15 +226,16 @@ static void mqtt_event(void *ctx, esp_event_base_t base, int32_t event, void *ar
             xQueueSend(acks, &ack, 0);
         }
         bool message = cJSON_IsObject(cJSON_GetObjectItemCaseSensitive(m, "message"));
+        bool tunnel = cJSON_IsObject(cJSON_GetObjectItemCaseSensitive(m, "tunnel"));
         if (pid && !strcmp(pid, boot) &&
-            (message || cJSON_GetObjectItemCaseSensitive(m, "command"))) {
-            QueueHandle_t queue = message ? messages : controls;
+            (message || tunnel || cJSON_GetObjectItemCaseSensitive(m, "command"))) {
+            QueueHandle_t queue = (message || tunnel) ? messages : controls;
             if (queue && xQueueSend(queue, &m, 0) == pdTRUE) {
                 eh_agent_notify();
                 break;
             }
             // A fresh hello requests the outstanding command again.
-            if (!message) signal_event(IOT_OFFLINE);
+            if (!message && !tunnel) signal_event(IOT_OFFLINE);
         }
         cJSON_Delete(m);
         break;

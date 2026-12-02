@@ -69,6 +69,18 @@ esp_err_t eh_console_set(bool enabled);
 int64_t eh_console_deadline(void);
 void eh_console_flush(void);
 
+/* ---- reverse HTTP tunnel (eh_tunnel.c) ---- */
+#if CONFIG_EH_LAUNCHER
+static inline void eh_tunnel_wake(const char *token, const char *path) { (void)token; (void)path; }
+static inline void eh_tunnel_on_network_down(void) {}
+static inline void eh_tunnel_hello_json(cJSON *obj) { (void)obj; }
+#else
+void eh_tunnel_wake(const char *token, const char *path);
+void eh_tunnel_on_network_down(void);
+void eh_tunnel_hello_json(cJSON *obj);
+#endif
+esp_err_t eh_hub_host(char *buf, size_t len);
+
 static inline bool eh_is_bootloader(void)
 {
 #if CONFIG_EH_LAUNCHER

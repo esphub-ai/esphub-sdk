@@ -85,6 +85,37 @@ esp_err_t eh_cmd_register(const char *name, const char *help, eh_cmd_handler_t h
  * Never blocks; dropped (and counted) when the outbound queue is full. */
 void eh_event(const char *name, const char *json);
 
+/* ---- reverse HTTP tunnel ------------------------------------------------------------- */
+/* Expose a local HTTP port (e.g. esp_http_server on 127.0.0.1:80) through EspHub's
+ * owner-only Cloudflare Worker reverse tunnel (https://<device-slug>.esphub.io).
+ *
+ * On-demand wake-to-tunnel: while idle no WebSocket/TLS session is held open so sleep
+ * is unaffected. All stream buffers and task resources are pre-allocated up front in
+ * eh_tunnel_enable(), which fails fast if PSRAM / Kconfig / socket prerequisites are
+ * not met. v1 requires PSRAM (CONFIG_SPIRAM=y and CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y),
+ * CONFIG_LWIP_NETIF_LOOPBACK=y, CONFIG_MBEDTLS_SSL_IN_CONTENT_LEN >= 16384, and
+ * CONFIG_LWIP_MAX_SOCKETS >= 6 + 2 * max_streams. */
+typedef struct {
+    uint16_t local_port;          /* Local TCP/HTTP port on 127.0.0.1 (default 80) */
+    uint8_t max_streams;          /* Concurrent stream slots 1..8 (default 3); reported to Hub DO */
+    uint32_t stream_rx_buf_bytes; /* Pre-allocated RX ring buffer & flow-control window per stream (default 8192) */
+    uint32_t stream_tx_buf_bytes; /* Pre-allocated TX buffer per stream (default 4096) */
+    uint32_t idle_timeout_sec;    /* Close idle tunnel WSS after N seconds with 0 streams (default 300) */
+} eh_tunnel_config_t;
+
+#define EH_TUNNEL_CONFIG_DEFAULT()         \
+    ((eh_tunnel_config_t){                 \
+        .local_port = 80,                  \
+        .max_streams = 3,                  \
+        .stream_rx_buf_bytes = 8192,       \
+        .stream_tx_buf_bytes = 4096,       \
+        .idle_timeout_sec = 300,           \
+    })
+
+esp_err_t eh_tunnel_enable(const eh_tunnel_config_t *cfg);
+esp_err_t eh_tunnel_disable(void);
+bool eh_tunnel_active(void);
+
 #ifdef __cplusplus
 }
 #endif

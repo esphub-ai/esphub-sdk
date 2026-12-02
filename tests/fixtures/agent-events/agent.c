@@ -88,6 +88,18 @@ static esp_err_t fake_install(const cJSON *args, cJSON *data, char *err, size_t 
 static int local_prints, log_batches;
 static bool fail_console_allocation;
 void *eh_malloc_large(size_t n) { return fail_console_allocation ? NULL : malloc(n); }
+#if !CONFIG_EH_LAUNCHER
+static unsigned tunnel_wakes, tunnel_net_downs;
+static char last_tunnel_token[128], last_tunnel_path[192];
+void eh_tunnel_wake(const char *token, const char *path)
+{
+    tunnel_wakes++;
+    snprintf(last_tunnel_token, sizeof(last_tunnel_token), "%s", token ? token : "");
+    snprintf(last_tunnel_path, sizeof(last_tunnel_path), "%s", path ? path : "");
+}
+void eh_tunnel_on_network_down(void) { tunnel_net_downs++; }
+void eh_tunnel_hello_json(cJSON *obj) { (void)obj; }
+#endif
 static int local_console(const char *fmt, va_list args)
 {
     ++local_prints;
