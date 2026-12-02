@@ -45,6 +45,11 @@ void eh_install_result_ready(void);
 typedef esp_err_t (*eh_op_handler_t)(const cJSON *args, cJSON *data, char *err, size_t errlen);
 /* Registers or overrides an op (e.g. the bootloader overrides "install"). */
 esp_err_t eh_op_register(const char *op, eh_op_handler_t handler);
+/* Returns the active MQTT command_id during an op handler, or "" outside a command. */
+const char *eh_current_command_id(void);
+/* Optional callback returning a freshly allocated layout JSON object to embed in hello. */
+typedef cJSON *(*eh_layout_provider_t)(void);
+void eh_set_layout_provider(eh_layout_provider_t fn);
 
 
 int eh_cmd_run(const char *name, const cJSON *argv, char **out_text);

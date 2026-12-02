@@ -35,9 +35,16 @@ static int64_t expected_reboot;
 static void (*task_entry)(void *);
 static cJSON *control;
 static char *pending_install;
-static unsigned pending_erases, final_events, received_events;
+static unsigned pending_erases, hello_installs, hello_layouts, received_events;
 static const esp_partition_t partition = { .label = "app" };
 static const esp_app_desc_t descriptor = { .project_name = "native-test", .version = "1" };
+
+static cJSON *fake_layout(void)
+{
+    cJSON *layout = cJSON_CreateObject();
+    cJSON_AddNumberToObject(layout, "app_size_bytes", 2097152);
+    return layout;
+}
 
 static bool is(const char *name) { return !strcmp(scenario, name); }
 static void finish(void) { longjmp(done, 1); }
@@ -69,7 +76,7 @@ static esp_err_t echo(const cJSON *args, cJSON *data, char *err, size_t len)
 static esp_err_t fake_install(const cJSON *args, cJSON *data, char *err, size_t len)
 {
     cJSON_AddStringToObject(data, "kind", "app");
-    cJSON_AddStringToObject(data, "transfer_id", "11111111-2222-3333-4444-555555555555");
+    cJSON_AddStringToObject(data, "command_id", eh_current_command_id());
     cJSON *layout = cJSON_AddObjectToObject(data, "layout");
     cJSON_AddNumberToObject(layout, "app_size_bytes", 2097152);
     xEventGroupSetBits(ota_transport, OTA_PAUSE);
@@ -285,6 +292,8 @@ static void on_wait(TickType_t ticks)
         console_scenario(step, ticks);
     } else if (is("idle-online")) {
         forever(ticks); assert(eh_connected()); finish();
+    } else if (is("hello-layout")) {
+        forever(ticks); assert(eh_connected() && hello_layouts == 1); finish();
     } else if (is("queued-events")) {
         forever(ticks);
         if (step == 0) { eh_event("first", "{\"n\":1}"); eh_event("second", "{\"n\":2}"); }
@@ -353,9 +362,9 @@ static void on_wait(TickType_t ticks)
     } else if (is("ota-result-wake")) {
         forever(ticks);
         if (step == 0) {
-            pending_install = strdup("{\"t\":\"event\",\"name\":\"install.done\",\"data\":{}}");
+            pending_install = strdup("{\"t\":\"event\",\"name\":\"install.done\",\"data\":{\"command_id\":\"11111111-2222-3333-4444-555555555555\",\"kind\":\"app\"}}");
             eh_install_result_ready();
-        } else { assert(final_events == 1 && pending_erases == 1 && eh_connected()); finish(); }
+        } else { assert(hello_installs == 1 && hellos == 2 && pending_erases == 1 && eh_connected()); finish(); }
     } else if (is("ota-install-received")) {
         if (step == 0) {
             forever(ticks);
@@ -441,6 +450,21 @@ bool eh_iot_publish(cJSON *frame, bool confirm)
     clock_us += publish_cost_us; publish_cost_us = 0;
     if (!strcmp(type, "hello")) {
         ++hellos; assert(confirm);
+        const cJSON *fw = cJSON_GetObjectItem(frame, "fw");
+        assert(fw && strlen(cJSON_GetStringValue(cJSON_GetObjectItem(fw, "sha256"))) == 64);
+        assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(frame, "partition")), "app"));
+        const cJSON *layout = cJSON_GetObjectItem(frame, "layout");
+        if (layout) {
+            assert(cJSON_GetObjectItem(layout, "app_size_bytes")->valueint == 2097152);
+            ++hello_layouts;
+        }
+        const cJSON *install = cJSON_GetObjectItem(frame, "install");
+        if (install) {
+            assert(cJSON_IsTrue(cJSON_GetObjectItem(install, "ok")));
+            assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(install, "command_id")),
+                           "11111111-2222-3333-4444-555555555555"));
+            ++hello_installs;
+        }
         if (fail_hello) { fail_hello = false; return false; }
     }
     else if (!strcmp(type, "res")) {
@@ -453,13 +477,12 @@ bool eh_iot_publish(cJSON *frame, bool confirm)
         if (fail_result) { fail_result = false; return false; }
     } else if (!strcmp(type, "event")) {
         const char *name = cJSON_GetStringValue(cJSON_GetObjectItem(frame, "name")); assert(name);
-        if (!strcmp(name, "install.done")) { ++final_events; assert(confirm); }
-        else if (!strcmp(name, "install.received")) {
+        if (!strcmp(name, "install.received")) {
             ++received_events;
             assert(confirm && stops == 0);
             const cJSON *data = cJSON_GetObjectItem(frame, "data");
             assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(data, "kind")), "app"));
-            assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(data, "transfer_id")),
+            assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(data, "command_id")),
                            "11111111-2222-3333-4444-555555555555"));
             assert(cJSON_GetObjectItem(cJSON_GetObjectItem(data, "layout"), "app_size_bytes")->valueint == 2097152);
         }
@@ -606,6 +629,7 @@ int main(int argc, char **argv)
     if (is("reconnect-deadline") || is("retry-before-reboot")) start_ok = false;
     if (is("slow-enroll-clock")) start_cost_us = CONNECT_TIMEOUT_US;
     if (is("hello-failure-recovery")) fail_hello = true;
+    if (is("hello-layout")) eh_set_layout_provider(fake_layout);
     /* A producer may notify before start; this must be harmless. */
     eh_agent_notify();
     assert(eh_agent_start() == ESP_OK && task_entry);
