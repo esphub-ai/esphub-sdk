@@ -37,6 +37,7 @@ static cJSON *control;
 static char *pending_install;
 static unsigned pending_erases, hello_installs, hello_layouts, received_events;
 static const esp_partition_t partition = { .label = "app" };
+static const esp_partition_t *boot_partition = &partition;
 static const esp_app_desc_t descriptor = { .project_name = "native-test", .version = "1" };
 
 static cJSON *fake_layout(void)
@@ -550,7 +551,7 @@ void eh_registry_builtin_cmds(void) { }
 bool eh_ble_address(char out[18]) { return false; }
 const esp_partition_t *eh_bootloader_partition(void) { return &partition; }
 const esp_partition_t *esp_ota_get_running_partition(void) { return &partition; }
-const esp_partition_t *esp_ota_get_boot_partition(void) { return &partition; }
+const esp_partition_t *esp_ota_get_boot_partition(void) { return boot_partition; }
 const esp_partition_t *esp_partition_find_first(int type, int subtype, const char *label) { return &partition; }
 esp_err_t esp_ota_set_boot_partition(const esp_partition_t *p) { return boot_error; }
 const esp_app_desc_t *esp_app_get_description(void) { return &descriptor; }
@@ -631,10 +632,84 @@ static void test_error_diagnostics(void)
 #endif
 }
 
+static size_t cjson_live_allocs;
+static void *poison_cjson_malloc(size_t n)
+{
+    size_t hdr = sizeof(max_align_t);
+    unsigned char *raw = malloc(hdr + n);
+    assert(raw);
+    memcpy(raw, &n, sizeof(n));
+    ++cjson_live_allocs;
+    return raw + hdr;
+}
+static void poison_cjson_free(void *ptr)
+{
+    if (!ptr) return;
+    size_t hdr = sizeof(max_align_t), n = 0;
+    unsigned char *raw = (unsigned char *)ptr - hdr;
+    memcpy(&n, raw, sizeof(n));
+    memset(ptr, 0x5A, n);
+    assert(cjson_live_allocs > 0);
+    --cjson_live_allocs;
+    free(raw);
+}
+
+static void test_pending_install_target(void)
+{
+    cJSON_Hooks hooks = { .malloc_fn = poison_cjson_malloc, .free_fn = poison_cjson_free };
+    cJSON_InitHooks(&hooks);
+
+    bool has_pending = false, defer_reboot = false;
+
+    /* Target matches running partition: must stay ok even when freed cJSON memory is poisoned. */
+    pending_install = strdup("{\"t\":\"event\",\"name\":\"install.done\",\"target\":\"app\","
+                             "\"data\":{\"command_id\":\"11111111-2222-3333-4444-555555555555\",\"kind\":\"app\"}}");
+    cJSON *data = pending_install_json(&has_pending, &defer_reboot);
+    assert(data && has_pending && !defer_reboot);
+    assert(cJSON_IsTrue(cJSON_GetObjectItem(data, "ok")));
+    assert(!cJSON_GetObjectItem(data, "error"));
+    cJSON_Delete(data);
+    free(pending_install);
+    pending_install = NULL;
+    assert(cjson_live_allocs == 0);
+
+    /* Target mismatches running partition: reports failure without leaking frame. */
+    pending_install = strdup("{\"t\":\"event\",\"name\":\"install.done\",\"target\":\"ota_0\","
+                             "\"data\":{\"command_id\":\"11111111-2222-3333-4444-555555555555\",\"kind\":\"app\"}}");
+    data = pending_install_json(&has_pending, &defer_reboot);
+    assert(data && has_pending && !defer_reboot);
+    assert(cJSON_IsFalse(cJSON_GetObjectItem(data, "ok")));
+    assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(data, "error")),
+                   "Boot selection did not take effect"));
+    cJSON_Delete(data);
+    free(pending_install);
+    pending_install = NULL;
+    assert(cjson_live_allocs == 0);
+
+#if CONFIG_EH_LAUNCHER
+    /* Launcher with boot partition matching target: defers reboot and frees both data and frame. */
+    static const esp_partition_t target_part = { .label = "ota_0" };
+    boot_partition = &target_part;
+    s_reboot_at_us = 0;
+    pending_install = strdup("{\"t\":\"event\",\"name\":\"install.done\",\"target\":\"ota_0\","
+                             "\"data\":{\"command_id\":\"11111111-2222-3333-4444-555555555555\",\"kind\":\"app\"}}");
+    data = pending_install_json(&has_pending, &defer_reboot);
+    assert(!data && !has_pending && defer_reboot && s_reboot_at_us > clock_us);
+    boot_partition = &partition;
+    s_reboot_at_us = 0;
+    free(pending_install);
+    pending_install = NULL;
+    assert(cjson_live_allocs == 0);
+#endif
+
+    cJSON_InitHooks(NULL);
+}
+
 int main(int argc, char **argv)
 {
     assert(argc == 2); scenario = argv[1];
     if (is("error-diagnostics")) { test_error_diagnostics(); return 0; }
+    if (is("pending-install-target")) { test_pending_install_target(); return 0; }
     if (is("offline-no-ip") || is("boot-ip-wake") || is("offline-reboot") ||
         is("sub-tick-reboot") || is("largest-reboot")) has_ip = false;
     if (is("unconfigured")) config_valid = false;

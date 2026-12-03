@@ -462,7 +462,6 @@ static cJSON *pending_install_json(bool *has_pending, bool *defer_reboot)
     const char *label = cJSON_GetStringValue(cJSON_GetObjectItem(frame, "target"));
     const esp_partition_t *run = esp_ota_get_running_partition();
     cJSON *data = cJSON_DetachItemFromObject(frame, "data");
-    cJSON_Delete(frame);
     if (!cJSON_IsObject(data)) {
         cJSON_Delete(data);
         data = cJSON_CreateObject();
@@ -473,6 +472,7 @@ static cJSON *pending_install_json(bool *has_pending, bool *defer_reboot)
         if (selected && !strcmp(selected->label, label)) {
             eh_schedule_reboot(300);
             cJSON_Delete(data);
+            cJSON_Delete(frame);
             *defer_reboot = true;
             return NULL;
         }
@@ -481,6 +481,7 @@ static cJSON *pending_install_json(bool *has_pending, bool *defer_reboot)
         if (!cJSON_GetObjectItem(data, "error"))
             cJSON_AddStringToObject(data, "error", "Boot selection did not take effect");
     }
+    cJSON_Delete(frame);
     if (!cJSON_GetObjectItem(data, "command_id")) {
         const char *tid = cJSON_GetStringValue(cJSON_GetObjectItem(data, "transfer_id"));
         if (tid) cJSON_AddStringToObject(data, "command_id", tid);
