@@ -10,6 +10,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -106,10 +107,10 @@ typedef struct {
 } ws_conn_t;
 
 /* Fixed pre-allocated tunnel state. */
-static bool s_enabled;
-static volatile bool s_stop_requested;
-static volatile bool s_session_abort;
-static volatile bool s_tunnel_active;
+static atomic_bool s_enabled;
+static atomic_bool s_stop_requested;
+static atomic_bool s_session_abort;
+static atomic_bool s_tunnel_active;
 static eh_tunnel_config_t s_cfg;
 static tunnel_slot_t *s_slots;
 static uint8_t *s_slot_slab;
@@ -120,13 +121,32 @@ static uint8_t *s_ws_tx_buf;
 /* Wake latch (written by eh_agent task on MQTT wake, read by tunnel task). */
 static char s_wake_token[128];
 static char s_wake_path[192];
-static volatile bool s_wake_pending;
+static bool s_wake_pending;
 
 #ifndef EH_TUNNEL_HOST_SIM
 static SemaphoreHandle_t s_wake_sem;
+static SemaphoreHandle_t s_stopped_sem;
 static SemaphoreHandle_t s_lock;
 static TaskHandle_t s_task;
 #endif
+
+static bool valid_token(const char *s)
+{
+    if (!s || !*s) return false;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (*p <= 0x20 || *p >= 0x7f || *p == '&' || *p == '#') return false;
+    }
+    return true;
+}
+
+static bool valid_path(const char *s)
+{
+    if (!s || s[0] != '/') return false;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (*p <= 0x20 || *p >= 0x7f || *p == '?' || *p == '#') return false;
+    }
+    return true;
+}
 
 static void be16_put(uint8_t *p, uint16_t v)
 {
@@ -245,39 +265,55 @@ static bool ws_transport_connect(ws_conn_t *c, const char *host, uint16_t port)
 #endif
 }
 
-static void wait_fd_writable(int fd)
+static void wait_fd_ready(int fd, bool for_write)
 {
-    fd_set wfds;
-    FD_ZERO(&wfds);
-    FD_SET(fd, &wfds);
+    if (fd < 0 || fd >= FD_SETSIZE) return;
+    fd_set fds;
+    FD_ZERO(&fds);
+    FD_SET(fd, &fds);
     struct timeval tv = {.tv_sec = 0, .tv_usec = 50000};
-    select(fd + 1, NULL, &wfds, NULL, &tv);
+    select(fd + 1, for_write ? NULL : &fds, for_write ? &fds : NULL, NULL, &tv);
 }
 
 static ssize_t ws_transport_write_all(ws_conn_t *c, const uint8_t *buf, size_t len)
 {
     size_t sent = 0;
+    int64_t deadline = monotonic_us() + (int64_t)EH_TUNNEL_CONNECT_TIMEOUT_MS * 1000;
     while (sent < len) {
-        if (s_stop_requested || s_session_abort) return -1;
+        if (atomic_load(&s_stop_requested) || atomic_load(&s_session_abort) || monotonic_us() > deadline) {
+            c->connected = false;
+            return -1;
+        }
 #ifdef EH_TUNNEL_HOST_SIM
         ssize_t n = send(c->fd, buf + sent, len - sent, 0);
         if (n < 0) {
             if (errno == EINTR) continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                wait_fd_writable(c->fd);
+                wait_fd_ready(c->fd, true);
                 continue;
             }
+            c->connected = false;
             return -1;
         }
-        if (n == 0) return -1;
+        if (n == 0) {
+            c->connected = false;
+            return -1;
+        }
         sent += (size_t)n;
 #else
         ssize_t n = esp_tls_conn_write(c->tls, buf + sent, len - sent);
-        if (n == ESP_TLS_ERR_SSL_WANT_WRITE || n == ESP_TLS_ERR_SSL_WANT_READ) {
-            wait_fd_writable(c->fd);
+        if (n == ESP_TLS_ERR_SSL_WANT_WRITE) {
+            wait_fd_ready(c->fd, true);
             continue;
         }
-        if (n <= 0) return -1;
+        if (n == ESP_TLS_ERR_SSL_WANT_READ) {
+            wait_fd_ready(c->fd, false);
+            continue;
+        }
+        if (n <= 0) {
+            c->connected = false;
+            return -1;
+        }
         sent += (size_t)n;
 #endif
     }
@@ -400,6 +436,8 @@ static bool ws_send_window_update(ws_conn_t *c, uint32_t sid, uint32_t inc)
 static bool ws_handshake(ws_conn_t *c, const char *host_header, const char *path, const char *token,
                          size_t *leftover_len)
 {
+    if (!valid_path(path) || !valid_token(token)) return false;
+
     uint8_t nonce[16];
     esp_fill_random(nonce, sizeof(nonce));
     char ws_key[32];
@@ -420,15 +458,12 @@ static bool ws_handshake(ws_conn_t *c, const char *host_header, const char *path
     const size_t max_hdr = 4096;
     int64_t deadline = monotonic_us() + (int64_t)EH_TUNNEL_CONNECT_TIMEOUT_MS * 1000;
     while (got < max_hdr) {
-        if (monotonic_us() > deadline) return false;
+        if (atomic_load(&s_stop_requested) || atomic_load(&s_session_abort) || monotonic_us() > deadline)
+            return false;
         ssize_t n = ws_transport_read(c, s_ws_rx_buf + got, max_hdr - got);
         if (n < 0) return false;
         if (n == 0) {
-            fd_set rfds;
-            FD_ZERO(&rfds);
-            FD_SET(c->fd, &rfds);
-            struct timeval tv = {.tv_sec = 0, .tv_usec = 100000};
-            select(c->fd + 1, &rfds, NULL, NULL, &tv);
+            wait_fd_ready(c->fd, false);
             continue;
         }
         got += (size_t)n;
@@ -438,7 +473,8 @@ static bool ws_handshake(ws_conn_t *c, const char *host_header, const char *path
                 s_ws_rx_buf[i + 2] == '\r' && s_ws_rx_buf[i + 3] == '\n') {
                 size_t hdr_end = i + 4;
                 if (hdr_end < 12 || memcmp(s_ws_rx_buf, "HTTP/1.1 101", 12) != 0) {
-                    ESP_LOGW(TAG, "tunnel handshake rejected: %.32s", (const char *)s_ws_rx_buf);
+                    int preview = got < 32 ? (int)got : 32;
+                    ESP_LOGW(TAG, "tunnel handshake rejected: %.*s", preview, (const char *)s_ws_rx_buf);
                     return false;
                 }
                 size_t extra = got - hdr_end;
@@ -519,6 +555,8 @@ static bool slot_rx_push(tunnel_slot_t *s, const uint8_t *data, size_t len)
     return true;
 }
 
+/* Returns false only when the WebSocket transport itself fails; a single local
+ * stream reset is isolated to its slot so other concurrent streams stay up. */
 static bool slot_flush_local(ws_conn_t *c, tunnel_slot_t *s)
 {
     size_t cap = s_cfg.stream_rx_buf_bytes;
@@ -528,9 +566,9 @@ static bool slot_flush_local(ws_conn_t *c, tunnel_slot_t *s)
         ssize_t n = send(s->fd, s->rx_buf + s->rx_head, chunk, 0);
         if (n < 0) {
             if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) break;
-            ws_send_rst(c, s->sid, RST_NORMAL);
+            uint32_t sid = s->sid;
             slot_reset(s);
-            return false;
+            return ws_send_rst(c, sid, RST_NORMAL);
         }
         if (n == 0) break;
         s->rx_head = (s->rx_head + (size_t)n) % cap;
@@ -716,6 +754,10 @@ static bool ws_drain_frames(ws_conn_t *c, size_t *rx_len, size_t *frag_len, uint
 static void run_tunnel_session(const char *host, uint16_t port, const char *host_header,
                                const char *path, const char *token)
 {
+    if (atomic_load(&s_stop_requested)) return;
+    /* Clear any prior network-down latch before starting a fresh session's handshake. */
+    atomic_store(&s_session_abort, false);
+
     ws_conn_t conn = {0};
     conn.fd = -1;
     if (!ws_transport_connect(&conn, host, port)) {
@@ -733,8 +775,7 @@ static void run_tunnel_session(const char *host, uint16_t port, const char *host
         return;
     }
 
-    s_tunnel_active = true;
-    s_session_abort = false;
+    atomic_store(&s_tunnel_active, true);
     size_t frag_len = 0;
     uint8_t frag_opcode = 0;
     int64_t last_activity = monotonic_us();
@@ -747,7 +788,7 @@ static void run_tunnel_session(const char *host, uint16_t port, const char *host
         goto done;
     }
 
-    while (!s_stop_requested && !s_session_abort && eh_net_has_ip()) {
+    while (!atomic_load(&s_stop_requested) && !atomic_load(&s_session_abort) && eh_net_has_ip()) {
         if (slots_active_count() == 0 && (monotonic_us() - last_activity) >= idle_limit_us) {
             ESP_LOGI(TAG, "tunnel idle timeout (%" PRIu32 "s), closing", s_cfg.idle_timeout_sec);
             ws_send_frame(&conn, 0x08, NULL, 0);
@@ -831,15 +872,17 @@ static void run_tunnel_session(const char *host, uint16_t port, const char *host
                     continue;
                 }
                 if (!slot_flush_local(&conn, s)) {
-                    /* slot closed or ws error */
-                    if (!conn.connected) ws_broken = true;
+                    ws_broken = true;
                 }
                 continue;
             }
 
             if (s->active && s->fd >= 0 && !s->connecting && FD_ISSET(s->fd, &wfds)) {
                 last_activity = monotonic_us();
-                slot_flush_local(&conn, s);
+                if (!slot_flush_local(&conn, s)) {
+                    ws_broken = true;
+                    continue;
+                }
             }
 
             if (s->active && s->fd >= 0 && !s->connecting && s->peer_credit > 0 && FD_ISSET(s->fd, &rfds)) {
@@ -871,7 +914,7 @@ static void run_tunnel_session(const char *host, uint16_t port, const char *host
 done:
     slots_close_all();
     ws_transport_close(&conn);
-    s_tunnel_active = false;
+    atomic_store(&s_tunnel_active, false);
     ESP_LOGI(TAG, "tunnel disconnected");
 }
 
@@ -882,7 +925,7 @@ static void tunnel_task(void *arg)
     for (;;) {
         /* Sleep indefinitely with zero polling so device power / sleep is unaffected. */
         xSemaphoreTake(s_wake_sem, portMAX_DELAY);
-        if (s_stop_requested) break;
+        if (atomic_load(&s_stop_requested)) break;
 
         char tok[sizeof(s_wake_token)] = "";
         char path[sizeof(s_wake_path)] = "";
@@ -892,7 +935,7 @@ static void tunnel_task(void *arg)
                 strlcpy(tok, s_wake_token, sizeof(tok));
                 strlcpy(path, s_wake_path, sizeof(path));
                 s_wake_pending = false;
-                have = tok[0] != '\0' && path[0] == '/';
+                have = valid_token(tok) && valid_path(path);
             }
             xSemaphoreGive(s_lock);
         }
@@ -903,6 +946,7 @@ static void tunnel_task(void *arg)
         run_tunnel_session(hub, 443, hub, path, tok);
     }
     s_task = NULL;
+    xSemaphoreGive(s_stopped_sem);
     vTaskDelete(NULL);
 }
 #endif
@@ -970,7 +1014,7 @@ static esp_err_t validate_prerequisites(const eh_tunnel_config_t *cfg)
 
 esp_err_t eh_tunnel_enable(const eh_tunnel_config_t *user_cfg)
 {
-    if (s_enabled) return ESP_ERR_INVALID_STATE;
+    if (atomic_load(&s_enabled)) return ESP_ERR_INVALID_STATE;
 
     eh_tunnel_config_t cfg = user_cfg ? *user_cfg : EH_TUNNEL_CONFIG_DEFAULT();
     if (cfg.local_port == 0) cfg.local_port = 80;
@@ -1007,24 +1051,26 @@ esp_err_t eh_tunnel_enable(const eh_tunnel_config_t *user_cfg)
     }
 
     s_cfg = cfg;
-    s_stop_requested = false;
-    s_session_abort = false;
+    atomic_store(&s_stop_requested, false);
+    atomic_store(&s_session_abort, false);
     s_wake_pending = false;
 
 #ifndef EH_TUNNEL_HOST_SIM
     if (!s_wake_sem) s_wake_sem = xSemaphoreCreateBinary();
+    if (!s_stopped_sem) s_stopped_sem = xSemaphoreCreateBinary();
     if (!s_lock) s_lock = xSemaphoreCreateMutex();
-    if (!s_wake_sem || !s_lock) {
+    if (!s_wake_sem || !s_stopped_sem || !s_lock) {
         free_preallocated();
         return ESP_ERR_NO_MEM;
     }
+    xSemaphoreTake(s_stopped_sem, 0);
     if (xTaskCreate(tunnel_task, "eh_tunnel", EH_TUNNEL_TASK_STACK, NULL, CONFIG_EH_TASK_PRIO, &s_task) != pdPASS) {
         free_preallocated();
         return ESP_ERR_NO_MEM;
     }
 #endif
 
-    s_enabled = true;
+    atomic_store(&s_enabled, true);
     ESP_LOGI(TAG, "eh_tunnel enabled: port=%u max_streams=%u preallocated=%zuB",
              (unsigned)s_cfg.local_port, (unsigned)s_cfg.max_streams,
              slab_bytes + 3 * EH_TUNNEL_WS_BUF_BYTES);
@@ -1033,15 +1079,13 @@ esp_err_t eh_tunnel_enable(const eh_tunnel_config_t *user_cfg)
 
 esp_err_t eh_tunnel_disable(void)
 {
-    if (!s_enabled) return ESP_OK;
-    s_stop_requested = true;
-    s_session_abort = true;
-    s_enabled = false;
+    if (!atomic_exchange(&s_enabled, false)) return ESP_OK;
+    atomic_store(&s_stop_requested, true);
+    atomic_store(&s_session_abort, true);
 #ifndef EH_TUNNEL_HOST_SIM
     if (s_wake_sem) xSemaphoreGive(s_wake_sem);
-    for (int i = 0; i < 50 && s_task != NULL; i++) {
-        vTaskDelay(pdMS_TO_TICKS(20));
-    }
+    /* Wait for tunnel_task to exit completely before freeing shared buffers. */
+    if (s_stopped_sem) xSemaphoreTake(s_stopped_sem, portMAX_DELAY);
 #endif
     slots_close_all();
     free_preallocated();
@@ -1050,12 +1094,12 @@ esp_err_t eh_tunnel_disable(void)
 
 bool eh_tunnel_active(void)
 {
-    return s_tunnel_active;
+    return atomic_load(&s_tunnel_active);
 }
 
 void eh_tunnel_wake(const char *token, const char *path)
 {
-    if (!s_enabled || !token || !*token || !path || path[0] != '/') return;
+    if (!atomic_load(&s_enabled) || !valid_token(token) || !valid_path(path)) return;
 #ifndef EH_TUNNEL_HOST_SIM
     if (s_lock && xSemaphoreTake(s_lock, pdMS_TO_TICKS(100)) == pdTRUE) {
         strlcpy(s_wake_token, token, sizeof(s_wake_token));
@@ -1073,12 +1117,12 @@ void eh_tunnel_wake(const char *token, const char *path)
 
 void eh_tunnel_on_network_down(void)
 {
-    s_session_abort = true;
+    atomic_store(&s_session_abort, true);
 }
 
 void eh_tunnel_hello_json(cJSON *obj)
 {
-    if (!s_enabled || !obj) return;
+    if (!atomic_load(&s_enabled) || !obj) return;
     cJSON *t = cJSON_AddObjectToObject(obj, "tunnel");
     if (!t) return;
     cJSON_AddNumberToObject(t, "port", s_cfg.local_port);

@@ -25,7 +25,7 @@ typedef struct { int unused; } wifi_init_config_t;
 #define WIFI_MODE_STA 0
 #define WIFI_INIT_CONFIG_DEFAULT() ((wifi_init_config_t){0})
 #define IPSTR "%u.%u.%u.%u"
-#define IP2STR(ip) 10u, 0u, 0u, (unsigned)((ip)->addr)
+#define IP2STR(ip) 10u, 0u, 0u, (unsigned)((ip)->addr & 0xffu)
 #define ESP_RETURN_ON_ERROR(expr, ...) do { esp_err_t e_ = (expr); if (e_ != ESP_OK) return e_; } while (0)
 static esp_err_t esp_netif_init(void) { return ESP_OK; }
 static esp_err_t esp_event_loop_create_default(void) { return ESP_OK; }

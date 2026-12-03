@@ -1,8 +1,8 @@
 import test from "node:test";
-import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { compileC, runTestBinary } from "./cc.js";
 
 test("native partition OTA install validates bounds, streams raw bytes, verifies SHA-256, and does not reboot", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "esphub-install-"));
@@ -26,34 +26,16 @@ test("native partition OTA install validates bounds, streams raw bytes, verifies
       mkdirSync(resolve(path, ".."), { recursive: true });
       writeFileSync(path, '#pragma once\n#include "fake-idf.h"\n');
     }
-    const cjson = execFileSync(
-      "pkg-config",
-      ["--cflags", "--libs", "libcjson"],
-      { encoding: "utf8" },
-    )
-      .trim()
-      .split(/\s+/);
     const exe = join(dir, "install-test");
-    execFileSync(
-      "cc",
-      [
-        "-std=c11",
+    compileC([join(fixture, "install.c"), "-o", exe], {
+      extra: [
         "-D_GNU_SOURCE",
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-        "-Wno-unused-parameter",
         "-I" + dir,
         "-I" + fixture,
         "-I" + resolve("."),
         "-Iinclude",
-        join(fixture, "install.c"),
-        ...cjson,
-        "-o",
-        exe,
       ],
-      { stdio: "pipe" },
-    );
+    });
     for (const [scenario, description] of [
       ["valid-partition", "streams raw bytes into tail data partition, verifies SHA-256, and skips reboot"],
       ["reject-prefix", "refuses data partitions before the app end boundary (e.g. nvs)"],
@@ -61,7 +43,7 @@ test("native partition OTA install validates bounds, streams raw bytes, verifies
       ["oversize", "rejects images larger than the target partition"],
       ["invalid-args", "rejects missing label or malformed sha256"],
     ]) {
-      await t.test(description, () => execFileSync(exe, [scenario]));
+      await t.test(description, () => runTestBinary(exe, [scenario]));
     }
   } finally {
     rmSync(dir, { recursive: true, force: true });

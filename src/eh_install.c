@@ -1,6 +1,7 @@
 /* Streaming HTTPS OTA. SPDX-License-Identifier: MIT */
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdatomic.h>
 #include <string.h>
 #include <strings.h>
 #include <inttypes.h>
@@ -35,7 +36,7 @@ typedef struct {
     char url[URL_LIMIT + 1];
     char id[37];
 } inst_t;
-static volatile bool s_running;
+static atomic_bool s_running;
 
 static const esp_partition_t *app_partition(void)
 {
@@ -339,9 +340,9 @@ static bool run_install(inst_t *in)
     const esp_partition_t *run = esp_ota_get_running_partition();
     const esp_partition_t *target = app_partition();
     if (bootloader) {
-        if (!strcmp(run->label, "launcher_a"))
+        if (run && !strcmp(run->label, "launcher_a"))
             target = esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_1, "launcher_b");
-        else if (!strcmp(run->label, "launcher_b"))
+        else if (run && !strcmp(run->label, "launcher_b"))
             target = esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_0, "launcher_a");
         else
             target = NULL;
@@ -360,7 +361,7 @@ static bool run_install(inst_t *in)
     uint32_t written = 0;
     const char *fail = NULL;
     if (!c || !buf || !header) { fail = "Out of memory"; goto out; }
-    if (!target || target->address == esp_ota_get_running_partition()->address) { fail = "Incompatible partition layout"; goto out; }
+    if (!target || !run || target->address == run->address) { fail = "Incompatible partition layout"; goto out; }
     uint32_t limit = target->size;
     eh_set_install_state("downloading");
     fail = open_download(c, private_artifact, &safe_redirect, &length);
@@ -424,15 +425,15 @@ static void install_task(void *arg)
     bool rebooting = run_install(in);
     eh_resume_mqtt();
     free(in);
-    if (!rebooting) s_running = false;
+    if (!rebooting) atomic_store(&s_running, false);
     vTaskDelete(NULL);
 }
 
 static bool start_task(inst_t *in)
 {
-    s_running = true;
+    atomic_store(&s_running, true);
     if (xTaskCreate(install_task, "eh_install", 8192, in, 2, NULL) != pdPASS) {
-        s_running = false;
+        atomic_store(&s_running, false);
         return false;
     }
     return true;
@@ -440,7 +441,7 @@ static bool start_task(inst_t *in)
 
 esp_err_t eh_install_op(const cJSON *args, cJSON *data, char *err, size_t errlen)
 {
-    if (s_running) {
+    if (atomic_load(&s_running)) {
         snprintf(err, errlen, "install already in progress");
         return ESP_ERR_INVALID_STATE;
     }
@@ -481,7 +482,8 @@ void eh_install_reconcile_boot(void)
     cJSON *marker = cJSON_Parse(saved);
     free(saved);
     const char *target = cJSON_GetStringValue(cJSON_GetObjectItem(marker, "target"));
-    if (target && !strcmp(target, esp_ota_get_running_partition()->label)) {
+    const esp_partition_t *run = esp_ota_get_running_partition();
+    if (target && run && !strcmp(target, run->label)) {
         cJSON_DeleteItemFromObject(marker, "target");
         char *result = cJSON_PrintUnformatted(marker);
         if (result) {

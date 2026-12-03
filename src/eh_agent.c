@@ -83,10 +83,10 @@ void eh_resume_mqtt(void)
     eh_agent_notify();
 }
 #endif
-static volatile bool s_mqtt_up, s_hello_acked, s_mqtt_broken;
+static atomic_bool s_mqtt_up, s_hello_acked, s_mqtt_broken;
 static int64_t s_conn_start_us, s_up_since_us, s_next_connect_us;
 static uint32_t s_backoff_ms = 1000;
-static volatile int64_t s_reboot_at_us;
+static int64_t s_reboot_at_us;
 static char s_boot_id[33];
 static char s_install_state[20] = "queued";
 static char s_inflight_id[37];
@@ -98,7 +98,7 @@ static char s_hub[EH_HUB_HOST_MAX + 1], s_tok[96];
 static op_t s_ops[MAX_OPS];
 static int s_nops;
 static eh_layout_provider_t s_layout_provider;
-static uint32_t s_events_dropped;
+static atomic_uint s_events_dropped;
 
 static portMUX_TYPE s_rmux = portMUX_INITIALIZER_UNLOCKED;
 
@@ -110,17 +110,17 @@ static int64_t now_us(void)
 static void ensure_queues(void)
 {
     static portMUX_TYPE m = portMUX_INITIALIZER_UNLOCKED;
-    static bool done;
-    if (done) {
+    static atomic_bool done;
+    if (atomic_load_explicit(&done, memory_order_acquire)) {
         return;
     }
     QueueHandle_t tx = xQueueCreate(16, sizeof(tx_item_t));
     QueueHandle_t rx = xQueueCreate(4, sizeof(char *));
     portENTER_CRITICAL(&m);
-    if (!done) {
+    if (!atomic_load_explicit(&done, memory_order_relaxed)) {
         s_txq = tx;
         s_message_rx = rx;
-        done = true;
+        atomic_store_explicit(&done, true, memory_order_release);
         tx = rx = NULL;
     }
     portEXIT_CRITICAL(&m);
@@ -174,12 +174,14 @@ void eh_http_apply_auth(esp_http_client_handle_t client)
 
 void eh_set_install_state(const char *state)
 {
-    strlcpy(s_install_state, state, sizeof(s_install_state));
+    portENTER_CRITICAL(&s_rmux);
+    strlcpy(s_install_state, state ? state : "", sizeof(s_install_state));
+    portEXIT_CRITICAL(&s_rmux);
 }
 
-bool eh_connected(void) { return s_mqtt_up && s_hello_acked; }
+bool eh_connected(void) { return atomic_load(&s_mqtt_up) && atomic_load(&s_hello_acked); }
 
-bool eh_mqtt_connected(void) { return s_mqtt_up; }
+bool eh_mqtt_connected(void) { return atomic_load(&s_mqtt_up); }
 
 void eh_schedule_reboot(uint32_t delay_ms)
 {
@@ -224,7 +226,7 @@ static bool txq_post(char *frame, unsigned session)
     tx_item_t item = {frame, session};
     if (!s_txq || xQueueSend(s_txq, &item, 0) != pdTRUE) {
         free(frame);
-        if (!session) s_events_dropped++;
+        if (!session) atomic_fetch_add_explicit(&s_events_dropped, 1, memory_order_relaxed);
         return false;
     }
     eh_agent_notify();
@@ -268,9 +270,18 @@ char *eh_message_receive(void)
 void eh_event_json(const char *name, cJSON *data)
 {
     cJSON *o = cJSON_CreateObject();
+    if (!o) {
+        cJSON_Delete(data);
+        return;
+    }
+    cJSON *payload = data ? data : cJSON_CreateObject();
+    if (!payload || !cJSON_AddItemToObject(o, "data", payload)) {
+        cJSON_Delete(payload);
+        cJSON_Delete(o);
+        return;
+    }
     cJSON_AddStringToObject(o, "t", "event");
     cJSON_AddStringToObject(o, "name", name);
-    cJSON_AddItemToObject(o, "data", data ? data : cJSON_CreateObject());
     char *s = cJSON_PrintUnformatted(o);
     cJSON_Delete(o);
     txq_push(s);
@@ -368,7 +379,11 @@ static void diagnostics_fill(cJSON *o)
         cJSON *pi = cJSON_AddObjectToObject(o, "pending_install");
         const cJSON *kind = cJSON_GetObjectItemCaseSensitive(pj, "kind");
         if (cJSON_IsString(kind)) cJSON_AddStringToObject(pi, "kind", kind->valuestring);
-        cJSON_AddStringToObject(pi, "state", s_install_state);
+        char install_state[sizeof(s_install_state)];
+        portENTER_CRITICAL(&s_rmux);
+        strlcpy(install_state, s_install_state, sizeof(install_state));
+        portEXIT_CRITICAL(&s_rmux);
+        cJSON_AddStringToObject(pi, "state", install_state);
     } else {
         cJSON_AddNullToObject(o, "pending_install");
     }
@@ -459,20 +474,22 @@ static cJSON *pending_install_json(bool *has_pending, bool *defer_reboot)
     }
     const char *name = cJSON_GetStringValue(cJSON_GetObjectItem(frame, "name"));
     bool ok = name && !strcmp(name, "install.done");
-    const char *label = cJSON_GetStringValue(cJSON_GetObjectItem(frame, "target"));
+    char target[17] = "";
+    const char *raw_target = cJSON_GetStringValue(cJSON_GetObjectItem(frame, "target"));
+    if (raw_target) strlcpy(target, raw_target, sizeof(target));
     const esp_partition_t *run = esp_ota_get_running_partition();
     cJSON *data = cJSON_DetachItemFromObject(frame, "data");
+    cJSON_Delete(frame);
     if (!cJSON_IsObject(data)) {
         cJSON_Delete(data);
         data = cJSON_CreateObject();
     }
-    if (label && run && strcmp(label, run->label)) {
+    if (target[0] && run && strcmp(target, run->label)) {
 #if CONFIG_EH_LAUNCHER
         const esp_partition_t *selected = esp_ota_get_boot_partition();
-        if (selected && !strcmp(selected->label, label)) {
+        if (selected && !strcmp(selected->label, target)) {
             eh_schedule_reboot(300);
             cJSON_Delete(data);
-            cJSON_Delete(frame);
             *defer_reboot = true;
             return NULL;
         }
@@ -481,7 +498,6 @@ static cJSON *pending_install_json(bool *has_pending, bool *defer_reboot)
         if (!cJSON_GetObjectItem(data, "error"))
             cJSON_AddStringToObject(data, "error", "Boot selection did not take effect");
     }
-    cJSON_Delete(frame);
     if (!cJSON_GetObjectItem(data, "command_id")) {
         const char *tid = cJSON_GetStringValue(cJSON_GetObjectItem(data, "transfer_id"));
         if (tid) cJSON_AddStringToObject(data, "command_id", tid);
@@ -892,16 +908,17 @@ esp_err_t eh_agent_start(void)
         return ESP_ERR_INVALID_STATE;
     }
     s_started = true;
+    esp_err_t e = ESP_ERR_NO_MEM;
 #if CONFIG_EH_LAUNCHER
     ota_transport = xEventGroupCreate();
-    if (!ota_transport) return ESP_ERR_NO_MEM;
+    if (!ota_transport) goto fail;
 #endif
     s_wake = xSemaphoreCreateBinary();
-    if (!s_wake) return ESP_ERR_NO_MEM;
-    esp_err_t e = eh_nvs_init();
+    if (!s_wake) goto fail;
+    e = eh_nvs_init();
     if (e != ESP_OK) {
         ESP_LOGE(TAG, "nvs init: " EH_ERR_FMT, EH_ERR_ARG(e));
-        return e;
+        goto fail;
     }
     ensure_queues();
     for (int i = 0; i < 4; ++i) {
@@ -918,10 +935,25 @@ esp_err_t eh_agent_start(void)
     ESP_LOGI(TAG, "agent start: %s %s role=%s boot_id=%s", d->project_name, d->version,
              eh_is_bootloader() ? "bootloader" : "app", s_boot_id);
     if (xTaskCreate(agent_task, "eh_agent", CONFIG_EH_TASK_STACK, NULL, CONFIG_EH_TASK_PRIO, NULL) != pdPASS) {
-        return ESP_ERR_NO_MEM;
+        e = ESP_ERR_NO_MEM;
+        goto fail;
     }
 #if CONFIG_EH_LAUNCHER
     xTaskCreate(sntp_task, "eh_sntp", 3072, NULL, 3, NULL);
 #endif
     return ESP_OK;
+
+fail:
+    if (s_wake) {
+        vSemaphoreDelete(s_wake);
+        s_wake = NULL;
+    }
+#if CONFIG_EH_LAUNCHER
+    if (ota_transport) {
+        vEventGroupDelete(ota_transport);
+        ota_transport = NULL;
+    }
+#endif
+    s_started = false;
+    return e;
 }

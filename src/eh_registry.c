@@ -3,6 +3,8 @@
 #include <string.h>
 #include <stdlib.h>
 #include <stdarg.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "esp_log.h"
 #include "esp_heap_caps.h"
 #include "esp_system.h"
@@ -22,13 +24,14 @@ struct eh_out {
 };
 
 typedef struct {
-    char *name;
+    char name[24];
     char *help;
     eh_cmd_handler_t fn;
 } cmd_t;
 
 static cmd_t s_cmds[CONFIG_EH_MAX_CMDS];
 static int s_ncmds;
+static portMUX_TYPE s_cmd_lock = portMUX_INITIALIZER_UNLOCKED;
 
 int eh_outf(eh_out_t *o, const char *fmt, ...)
 {
@@ -52,61 +55,94 @@ int eh_outf(eh_out_t *o, const char *fmt, ...)
 
 esp_err_t eh_cmd_register(const char *name, const char *help, eh_cmd_handler_t handler)
 {
-    if (!name || !*name || !handler || strlen(name) > 23) {
+    if (!name || !*name || !handler || strlen(name) >= sizeof(s_cmds[0].name)) {
         return ESP_ERR_INVALID_ARG;
     }
+    char *help_copy = strdup(help ? help : "");
+    if (!help_copy) {
+        return ESP_ERR_NO_MEM;
+    }
+    esp_err_t err = ESP_OK;
+    portENTER_CRITICAL(&s_cmd_lock);
+    bool updated = false;
     for (int i = 0; i < s_ncmds; i++) {
         if (strcmp(s_cmds[i].name, name) == 0) {
             s_cmds[i].fn = handler; /* re-register replaces */
-            return ESP_OK;
+            updated = true;
+            break;
         }
     }
-    if (s_ncmds >= CONFIG_EH_MAX_CMDS) {
-        return ESP_ERR_NO_MEM;
+    if (!updated) {
+        if (s_ncmds >= CONFIG_EH_MAX_CMDS) {
+            err = ESP_ERR_NO_MEM;
+        } else {
+            strlcpy(s_cmds[s_ncmds].name, name, sizeof(s_cmds[s_ncmds].name));
+            s_cmds[s_ncmds].help = help_copy;
+            s_cmds[s_ncmds].fn = handler;
+            s_ncmds++;
+            help_copy = NULL;
+        }
     }
-    s_cmds[s_ncmds].name = strdup(name);
-    s_cmds[s_ncmds].help = strdup(help ? help : "");
-    s_cmds[s_ncmds].fn = handler;
-    s_ncmds++;
-    return ESP_OK;
+    portEXIT_CRITICAL(&s_cmd_lock);
+    free(help_copy);
+    return err;
 }
 
 int eh_cmd_run(const char *name, const cJSON *argv_json, char **out_text)
 {
     *out_text = NULL;
-    cmd_t *c = NULL;
+    char cmd_name[sizeof(s_cmds[0].name)] = "";
+    eh_cmd_handler_t fn = NULL;
+    portENTER_CRITICAL(&s_cmd_lock);
     for (int i = 0; i < s_ncmds; i++) {
         if (strcmp(s_cmds[i].name, name) == 0) {
-            c = &s_cmds[i];
+            strlcpy(cmd_name, s_cmds[i].name, sizeof(cmd_name));
+            fn = s_cmds[i].fn;
             break;
         }
     }
-    if (!c) {
+    portEXIT_CRITICAL(&s_cmd_lock);
+    if (!fn) {
         return -1000;
     }
     char *argv[MAX_ARGS + 1] = {0};
     int argc = 0;
-    argv[argc++] = (char *)c->name;
+    argv[argc++] = cmd_name;
     const cJSON *it;
+    bool oom = false;
     cJSON_ArrayForEach(it, argv_json) {
         if (argc >= MAX_ARGS) {
             break;
         }
         char tmp[32];
+        char *arg = NULL;
         if (cJSON_IsString(it)) {
-            argv[argc++] = strdup(it->valuestring);
+            arg = strdup(it->valuestring);
         } else if (cJSON_IsNumber(it)) {
             snprintf(tmp, sizeof(tmp), "%.15g", it->valuedouble);
-            argv[argc++] = strdup(tmp);
+            arg = strdup(tmp);
         } else if (cJSON_IsBool(it)) {
-            argv[argc++] = strdup(cJSON_IsTrue(it) ? "true" : "false");
+            arg = strdup(cJSON_IsTrue(it) ? "true" : "false");
+        } else {
+            continue;
         }
+        if (!arg) {
+            oom = true;
+            break;
+        }
+        argv[argc++] = arg;
+    }
+    if (oom) {
+        for (int i = 1; i < argc; i++) {
+            free(argv[i]);
+        }
+        return -1;
     }
     eh_out_t out = {.buf = malloc(CONFIG_EH_CMD_OUT_MAX), .len = 0, .cap = CONFIG_EH_CMD_OUT_MAX};
     if (out.buf) {
         out.buf[0] = '\0';
     }
-    int rc = c->fn(argc, argv, &out);
+    int rc = fn(argc, argv, &out);
     for (int i = 1; i < argc; i++) {
         free(argv[i]);
     }
@@ -122,7 +158,10 @@ int eh_cmd_run(const char *name, const cJSON *argv_json, char **out_text)
 
 static int cmd_help(int argc, char **argv, eh_out_t *out)
 {
-    for (int i = 0; i < s_ncmds; i++) {
+    portENTER_CRITICAL(&s_cmd_lock);
+    int n = s_ncmds;
+    portEXIT_CRITICAL(&s_cmd_lock);
+    for (int i = 0; i < n; i++) {
         eh_outf(out, "%-12s %s\n", s_cmds[i].name, s_cmds[i].help);
     }
     return 0;
@@ -169,7 +208,9 @@ static int cmd_wifi(int argc, char **argv, eh_out_t *out)
         int i = 0;
         cJSON_ArrayForEach(o, arr)
         {
-            eh_outf(out, "%d. %s%s%s%s\n", ++i, cJSON_GetObjectItem(o, "ssid")->valuestring,
+            const char *ssid = cJSON_GetStringValue(cJSON_GetObjectItem(o, "ssid"));
+            if (!ssid) continue;
+            eh_outf(out, "%d. %s%s%s%s\n", ++i, ssid,
                       cJSON_IsTrue(cJSON_GetObjectItem(o, "hidden")) ? " [hidden]" : "",
                       cJSON_IsTrue(cJSON_GetObjectItem(o, "open")) ? " [open]" : "",
                       cJSON_IsTrue(cJSON_GetObjectItem(o, "current")) ? " <- connected" : "");
@@ -213,10 +254,17 @@ static int cmd_wifi(int argc, char **argv, eh_out_t *out)
 
 static void builtin(const char *name, const char *help, eh_cmd_handler_t fn)
 {
+    bool exists = false;
+    portENTER_CRITICAL(&s_cmd_lock);
     for (int i = 0; i < s_ncmds; i++) {
         if (strcmp(s_cmds[i].name, name) == 0) {
-            return; /* the app registered its own version first */
+            exists = true;
+            break;
         }
+    }
+    portEXIT_CRITICAL(&s_cmd_lock);
+    if (exists) {
+        return; /* the app registered its own version first */
     }
     eh_cmd_register(name, help, fn);
 }

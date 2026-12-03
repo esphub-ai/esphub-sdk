@@ -564,7 +564,7 @@ static void manual_test(const char *scenario)
     if (save_failed) fail_next_save = true;
     run();
     assert_config(0, "requested", false, 0, 0);
-    assert(zeroizations == 1);
+    assert(zeroizations >= 1);
     if (failed || save_failed) {
         assert(!strcmp(eh_wifi_join_state(), "failed"));
         assert_current("saved");
@@ -733,7 +733,7 @@ static void list_test(void)
     assert_saved(1, "home", false);
     assert(eh_wifi_add("", "pass", false) == ESP_ERR_INVALID_ARG);
     for (int i = 0; i < EH_WIFI_MAX; i++) {
-        char ssid[8];
+        char ssid[16];
         snprintf(ssid, sizeof(ssid), "net%d", i);
         assert(eh_wifi_add(ssid, NULL, false) == ESP_OK);
     }

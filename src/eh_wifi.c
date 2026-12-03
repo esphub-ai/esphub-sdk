@@ -166,6 +166,9 @@ esp_err_t eh_wifi_add(const char *ssid, const char *pass, bool hidden)
         memcpy(s_nets, previous, sizeof(previous));
         s_count = previous_count;
     }
+    mbedtls_platform_zeroize(&n, sizeof(n));
+    mbedtls_platform_zeroize(kept, sizeof(kept));
+    mbedtls_platform_zeroize(previous, sizeof(previous));
     unlock();
     if (saved != ESP_OK) return saved;
     ESP_LOGI(EH_TAG, "wifi: saved %s%s (%d networks)", ssid, hidden ? " (hidden)" : "", w);
@@ -267,6 +270,7 @@ static int scan_locked(eh_ap_t *out, int max)
     esp_wifi_scan_get_ap_records(&n, recs);
     int m = 0;
     for (int i = 0; i < n; i++) {
+        recs[i].ssid[sizeof(recs[i].ssid) - 1] = 0;
         const char *ssid = (const char *)recs[i].ssid;
         if (!ssid[0]) {
             continue;
@@ -506,8 +510,8 @@ static void try_requested_network(void)
 
 static void wifi_task(void *arg)
 {
+    static eh_ap_t seen[SCAN_MAX];
     uint32_t backoff_ms = 2000;
-    eh_ap_t *seen = calloc(SCAN_MAX, sizeof(eh_ap_t));
     for (;;) {
         xEventGroupWaitBits(s_ev, EV_MANAGED | EV_STARTED, pdFALSE, pdTRUE, portMAX_DELAY);
         if (join_queued()) {
@@ -561,9 +565,10 @@ static void wifi_task(void *arg)
         xSemaphoreTake(s_radio_mu, portMAX_DELAY);
         if (!managed()) {
             xSemaphoreGive(s_radio_mu);
+            mbedtls_platform_zeroize(nets, sizeof(nets));
             continue;
         }
-        int nseen = seen ? scan_locked(seen, SCAN_MAX) : -1;
+        int nseen = scan_locked(seen, SCAN_MAX);
         /* order: visible saved networks by signal, then the rest (hidden / not seen) in saved order */
         int order[EH_WIFI_MAX], k = 0;
         bool used[EH_WIFI_MAX] = {0};
@@ -595,6 +600,7 @@ static void wifi_task(void *arg)
             }
         }
         xSemaphoreGive(s_radio_mu);
+        mbedtls_platform_zeroize(nets, sizeof(nets));
 
         if (ok) {
             backoff_ms = 2000;
