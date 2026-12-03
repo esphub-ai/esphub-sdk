@@ -6,6 +6,7 @@ import { join, resolve } from "node:path";
 
 const scenarios = [
   "error-diagnostics",
+  "pending-install-target",
   "idle-online",
   "hello-layout",
   "console-capture",
