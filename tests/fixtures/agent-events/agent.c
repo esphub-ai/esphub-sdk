@@ -625,6 +625,8 @@ static void test_error_diagnostics(void)
         assert(strstr(diagnostic_logs, expected));
         net_error = ESP_OK;
         /* Tear down synthetic start between iterations so LSan verifies zero leaks. */
+        vQueueDelete(s_txq); s_txq = NULL;
+        vQueueDelete(s_message_rx); s_message_rx = NULL;
         vSemaphoreDelete(s_wake); s_wake = NULL;
 #if CONFIG_EH_LAUNCHER
         vEventGroupDelete(ota_transport); ota_transport = NULL;

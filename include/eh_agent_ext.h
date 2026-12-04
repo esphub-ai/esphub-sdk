@@ -98,6 +98,9 @@ const char *eh_wifi_auth_str(int auth);
 void eh_wifi_setup_command(cJSON *request, cJSON *reply);
 bool eh_mqtt_connected(void); /* socket up (hello may not be acked yet) */
 
+/* Encode n bytes as 2*n lowercase hex chars plus NUL. */
+void eh_hex(const uint8_t *in, size_t n, char *out);
+
 /* NVS helpers (namespace eh). */
 esp_err_t eh_nvs_init(void);
 esp_err_t eh_nvs_get_str(const char *key, char *buf, size_t len);

@@ -609,7 +609,6 @@ static bool handle_tunnel_frame(ws_conn_t *c, const uint8_t *buf, size_t len, in
         tunnel_slot_t *s = slot_alloc(sid);
         if (!s) return ws_send_rst(c, sid, RST_SLOTS_FULL);
 
-        uint16_t port = (plen >= 2 && be16_get(payload) > 0) ? be16_get(payload) : s_cfg.local_port;
         int fd = socket(AF_INET, SOCK_STREAM, 0);
         if (fd < 0) {
             slot_reset(s);
@@ -618,7 +617,7 @@ static bool handle_tunnel_frame(ws_conn_t *c, const uint8_t *buf, size_t len, in
         ws_set_nonblocking(fd);
         struct sockaddr_in addr = {0};
         addr.sin_family = AF_INET;
-        addr.sin_port = htons(port);
+        addr.sin_port = htons(s_cfg.local_port);
         addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         int rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
         if (rc == 0) {
@@ -1017,11 +1016,6 @@ esp_err_t eh_tunnel_enable(const eh_tunnel_config_t *user_cfg)
     if (atomic_load(&s_enabled)) return ESP_ERR_INVALID_STATE;
 
     eh_tunnel_config_t cfg = user_cfg ? *user_cfg : EH_TUNNEL_CONFIG_DEFAULT();
-    if (cfg.local_port == 0) cfg.local_port = 80;
-    if (cfg.max_streams == 0) cfg.max_streams = 3;
-    if (cfg.stream_rx_buf_bytes == 0) cfg.stream_rx_buf_bytes = 8192;
-    if (cfg.stream_tx_buf_bytes == 0) cfg.stream_tx_buf_bytes = 4096;
-    if (cfg.idle_timeout_sec == 0) cfg.idle_timeout_sec = 300;
 
     esp_err_t check = validate_prerequisites(&cfg);
     if (check != ESP_OK) return check;

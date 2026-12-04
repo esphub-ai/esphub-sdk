@@ -81,7 +81,7 @@ int eh_outf(eh_out_t *out, const char *fmt, ...) __attribute__((format(printf, 2
 esp_err_t eh_cmd_register(const char *name, const char *help, eh_cmd_handler_t handler);
 
 /* ---- telemetry ----------------------------------------------------------------------- */
-/* json: a JSON object text (or NULL for {}). Invalid JSON is sent as {"text":"..."}.
+/* json: a JSON object text (or NULL for {}). Non-object or invalid JSON is dropped with a warning.
  * Never blocks; dropped (and counted) when the outbound queue is full. */
 void eh_event(const char *name, const char *json);
 

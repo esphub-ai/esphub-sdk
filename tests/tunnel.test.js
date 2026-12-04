@@ -425,16 +425,7 @@ test("production eh_tunnel.c proxies GET, 192 KiB flow-controlled POST/stream, c
     sendWsFrame(wsSocket, 0x02, encodeTunnelFrame(FRAME_RST, 10, Buffer.from([0])));
     sendWsFrame(wsSocket, 0x02, encodeTunnelFrame(FRAME_RST, 11, Buffer.from([0])));
 
-    // F. Refused local port returns RST_CONNECT_FAILED
-    const closedPort = Buffer.alloc(2);
-    closedPort.writeUInt16BE(1, 0); // port 1 closed on loopback
-    sendWsFrame(wsSocket, 0x02, encodeTunnelFrame(FRAME_OPEN, 13, closedPort));
-    const failEvt = await nextFrame();
-    assert.equal(failEvt.frame.sid, 13);
-    assert.equal(failEvt.frame.type, FRAME_RST);
-    assert.equal(failEvt.frame.payload.readUInt8(0), RST_CONNECT_FAILED);
-
-    // F2. Single local stream reset must NOT tear down the tunnel WebSocket session
+    // F. Single local stream reset must NOT tear down the tunnel WebSocket session
     const dropReq = Buffer.concat([
       Buffer.from("POST /drop HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 4096\r\n\r\n"),
       Buffer.alloc(2048, 0x41),
@@ -446,6 +437,14 @@ test("production eh_tunnel.c proxies GET, 192 KiB flow-controlled POST/stream, c
       Buffer.from("GET /hello HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"),
     );
     assert.match(afterDrop.raw.toString("utf8"), /200 OK[\s\S]*hello from esp32/);
+
+    // F2. Refused configured local port returns RST_CONNECT_FAILED (remote port field is ignored)
+    await new Promise((r) => localServer.close(r));
+    sendWsFrame(wsSocket, 0x02, encodeTunnelFrame(FRAME_OPEN, 16, zeroPort));
+    const failEvt = await nextFrame();
+    assert.equal(failEvt.frame.sid, 16);
+    assert.equal(failEvt.frame.type, FRAME_RST);
+    assert.equal(failEvt.frame.payload.readUInt8(0), RST_CONNECT_FAILED);
 
     // G. Close WS and verify clean exit with 0 runtime allocations & 0 leaks
     sendWsFrame(wsSocket, 0x08);

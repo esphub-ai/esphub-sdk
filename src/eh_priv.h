@@ -59,7 +59,6 @@ int eh_tx_power_cmd(int argc, char **argv, eh_out_t *out);
 void eh_utf8_sanitize(char *s);
 const char *eh_reset_reason_str(void);
 const char *eh_ota_state_str(const esp_partition_t *p);
-void eh_hex(const uint8_t *in, size_t n, char *out);
 cJSON *eh_partitions_json(void);
 
 /* ---- agent (eh_agent.c) ---- */

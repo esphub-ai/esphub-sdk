@@ -55,7 +55,7 @@ void eh_agent_notify(void)
         xSemaphoreGive(s_wake);
     }
 }
-typedef struct { char *frame; unsigned session; } tx_item_t;
+typedef struct { cJSON *frame; unsigned session; } tx_item_t;
 static QueueHandle_t s_txq, s_message_rx;
 static atomic_uint s_message_session;
 static unsigned s_message_generation;
@@ -91,7 +91,7 @@ static char s_boot_id[33];
 static char s_install_state[20] = "queued";
 static char s_inflight_id[37];
 static uint64_t s_last_sequence;
-static char *s_last_receipt;
+static cJSON *s_last_receipt;
 static bool s_iot_started;
 static bool s_started, s_cfg_ok;
 static char s_hub[EH_HUB_HOST_MAX + 1], s_tok[96];
@@ -107,27 +107,6 @@ static int64_t now_us(void)
     return esp_timer_get_time();
 }
 
-static void ensure_queues(void)
-{
-    static portMUX_TYPE m = portMUX_INITIALIZER_UNLOCKED;
-    static atomic_bool done;
-    if (atomic_load_explicit(&done, memory_order_acquire)) {
-        return;
-    }
-    QueueHandle_t tx = xQueueCreate(16, sizeof(tx_item_t));
-    QueueHandle_t rx = xQueueCreate(4, sizeof(char *));
-    portENTER_CRITICAL(&m);
-    if (!atomic_load_explicit(&done, memory_order_relaxed)) {
-        s_txq = tx;
-        s_message_rx = rx;
-        atomic_store_explicit(&done, true, memory_order_release);
-        tx = rx = NULL;
-    }
-    portEXIT_CRITICAL(&m);
-    if (tx) vQueueDelete(tx);
-    if (rx) vQueueDelete(rx);
-}
-
 /* ------------------------------------------------------------------ config */
 
 static bool load_config(void)
@@ -139,7 +118,7 @@ static bool load_config(void)
     if (strcmp(s_hub, hub) || strcmp(s_tok, token)) {
         s_last_sequence = 0;
         s_inflight_id[0] = 0;
-        free(s_last_receipt);
+        cJSON_Delete(s_last_receipt);
         s_last_receipt = NULL;
         strlcpy(s_hub, hub, sizeof(s_hub));
         strlcpy(s_tok, token, sizeof(s_tok));
@@ -219,13 +198,12 @@ void eh_set_layout_provider(eh_layout_provider_t provider)
     s_layout_provider = provider;
 }
 
-static bool txq_post(char *frame, unsigned session)
+static bool txq_post(cJSON *frame, unsigned session)
 {
-    ensure_queues();
     if (!frame) return false;
     tx_item_t item = {frame, session};
     if (!s_txq || xQueueSend(s_txq, &item, 0) != pdTRUE) {
-        free(frame);
+        cJSON_Delete(frame);
         if (!session) atomic_fetch_add_explicit(&s_events_dropped, 1, memory_order_relaxed);
         return false;
     }
@@ -233,7 +211,7 @@ static bool txq_post(char *frame, unsigned session)
     return true;
 }
 
-static void txq_push(char *frame)
+static void txq_push(cJSON *frame)
 {
     txq_post(frame, 0);
 }
@@ -252,12 +230,12 @@ bool eh_message_send(const char *json, const char *reply_to)
         cJSON_Delete(frame);
         return false;
     }
-    char *encoded = NULL;
-    if (cJSON_AddStringToObject(frame, "t", "message") &&
-        (!reply_to || cJSON_AddStringToObject(frame, "reply_to", reply_to)))
-        encoded = cJSON_PrintUnformatted(frame);
-    cJSON_Delete(frame);
-    return txq_post(encoded, session);
+    if (!cJSON_AddStringToObject(frame, "t", "message") ||
+        (reply_to && !cJSON_AddStringToObject(frame, "reply_to", reply_to))) {
+        cJSON_Delete(frame);
+        return false;
+    }
+    return txq_post(frame, session);
 }
 
 char *eh_message_receive(void)
@@ -280,20 +258,20 @@ void eh_event_json(const char *name, cJSON *data)
         cJSON_Delete(o);
         return;
     }
-    cJSON_AddStringToObject(o, "t", "event");
-    cJSON_AddStringToObject(o, "name", name);
-    char *s = cJSON_PrintUnformatted(o);
-    cJSON_Delete(o);
-    txq_push(s);
+    if (!cJSON_AddStringToObject(o, "t", "event") || !cJSON_AddStringToObject(o, "name", name)) {
+        cJSON_Delete(o);
+        return;
+    }
+    txq_push(o);
 }
 
 void eh_event(const char *name, const char *json)
 {
     cJSON *data = json ? cJSON_Parse(json) : cJSON_CreateObject();
     if (!cJSON_IsObject(data)) {
+        ESP_LOGW(TAG, "eh_event(%s): expected JSON object", name ? name : "");
         cJSON_Delete(data);
-        data = cJSON_CreateObject();
-        cJSON_AddStringToObject(data, "text", json);
+        return;
     }
     eh_event_json(name, data);
 }
@@ -362,13 +340,6 @@ static void diagnostics_fill(cJSON *o)
 #endif
     cJSON *fw = cJSON_GetObjectItem(o, "fw");
     cJSON_AddStringToObject(fw, "idf", d->idf_ver);
-    if (!cJSON_GetObjectItem(fw, "sha256")) {
-        char sha[65];
-        eh_hex(d->app_elf_sha256, 32, sha);
-        cJSON_AddStringToObject(fw, "sha256", sha);
-    }
-    if (!cJSON_GetObjectItem(o, "partition"))
-        cJSON_AddStringToObject(o, "partition", run ? run->label : "");
     cJSON_AddStringToObject(o, "ota_state", run ? eh_ota_state_str(run) : "");
     cJSON_AddStringToObject(o, "chip", CONFIG_IDF_TARGET);
     cJSON_AddStringToObject(o, "reset_reason", eh_reset_reason_str());
@@ -395,32 +366,12 @@ static void diagnostics_fill(cJSON *o)
     cJSON_AddNumberToObject(o, "uptime_ms", (double)(now_us() / 1000));
 }
 
-/* ------------------------------------------------------------------ socket */
+/* ------------------------------------------------------------------ transport */
 
-static bool send_text(const char *s, size_t len)
+static bool publish_frame(cJSON *frame, bool confirm, bool best_effort)
 {
-    cJSON *frame = cJSON_ParseWithLength(s, len);
-    if (!frame)
-        return false;
-    const char *id = cJSON_GetStringValue(cJSON_GetObjectItem(frame, "id"));
-    const char *t = cJSON_GetStringValue(cJSON_GetObjectItem(frame, "t"));
-    const char *name = cJSON_GetStringValue(cJSON_GetObjectItem(frame, "name"));
-    bool final = name && (!strcmp(name, "install.received") || !strcmp(name, "install.done") ||
-                          !strcmp(name, "install.failed"));
-    bool result = t && !strcmp(t, "res");
-    bool confirm = result || final || (t && !strcmp(t, "hello"));
-    bool best_effort = t && !strcmp(t, "message");
+    if (!frame) return false;
     bool sent = eh_iot_publish(frame, confirm);
-    if (result && id && !strcmp(id, s_inflight_id)) {
-        if (sent) {
-            free(s_last_receipt);
-            s_last_receipt = NULL;
-        } else if (s != s_last_receipt) {
-            free(s_last_receipt);
-            s_last_receipt = strndup(s, len);
-        }
-    }
-    cJSON_Delete(frame);
     if (!sent && !best_effort)
         s_mqtt_broken = true;
     return sent;
@@ -482,7 +433,7 @@ static cJSON *pending_install_json(bool *has_pending, bool *defer_reboot)
     cJSON_Delete(frame);
     if (!cJSON_IsObject(data)) {
         cJSON_Delete(data);
-        data = cJSON_CreateObject();
+        return NULL;
     }
     if (target[0] && run && strcmp(target, run->label)) {
 #if CONFIG_EH_LAUNCHER
@@ -498,11 +449,6 @@ static cJSON *pending_install_json(bool *has_pending, bool *defer_reboot)
         if (!cJSON_GetObjectItem(data, "error"))
             cJSON_AddStringToObject(data, "error", "Boot selection did not take effect");
     }
-    if (!cJSON_GetObjectItem(data, "command_id")) {
-        const char *tid = cJSON_GetStringValue(cJSON_GetObjectItem(data, "transfer_id"));
-        if (tid) cJSON_AddStringToObject(data, "command_id", tid);
-    }
-    cJSON_DeleteItemFromObject(data, "transfer_id");
     cJSON_DeleteItemFromObject(data, "ok");
     cJSON_AddBoolToObject(data, "ok", ok);
     *has_pending = true;
@@ -518,21 +464,20 @@ static bool send_hello(void)
     cJSON *install = pending_install_json(&has_pending, &defer_reboot);
     if (defer_reboot) return false;
     cJSON *o = cJSON_CreateObject();
+    if (!o) {
+        cJSON_Delete(install);
+        return false;
+    }
     cJSON_AddStringToObject(o, "t", "hello");
     hello_fill(o);
     if (install) cJSON_AddItemToObject(o, "install", install);
-    char *s = cJSON_PrintUnformatted(o);
+    bool ok = publish_frame(o, true, false);
     cJSON_Delete(o);
-    if (s) {
-        bool ok = send_text(s, strlen(s));
-        free(s);
-        if (ok && has_pending && eh_nvs_erase(EH_KEY_PENDING) != ESP_OK) {
-            s_mqtt_broken = true;
-            return false;
-        }
-        return ok;
+    if (ok && has_pending && eh_nvs_erase(EH_KEY_PENDING) != ESP_OK) {
+        s_mqtt_broken = true;
+        return false;
     }
-    return false;
+    return ok;
 }
 
 static void drain_txq(void)
@@ -540,18 +485,24 @@ static void drain_txq(void)
     tx_item_t item;
     while (xQueueReceive(s_txq, &item, 0) == pdTRUE) {
         bool ok = true;
-        if (!item.session || item.session == atomic_load(&s_message_session))
-            ok = send_text(item.frame, strlen(item.frame));
-        free(item.frame);
+        if (!item.session || item.session == atomic_load(&s_message_session)) {
+            bool best_effort = item.session != 0;
+            ok = publish_frame(item.frame, false, best_effort);
+        }
+        cJSON_Delete(item.frame);
         if (!ok && !item.session) break;
     }
 }
 
 /* ------------------------------------------------------------------ requests */
 
-static void send_res(const cJSON *id, bool ok, cJSON *data, const char *err)
+static cJSON *build_res(const cJSON *id, bool ok, cJSON *data, const char *err)
 {
     cJSON *o = cJSON_CreateObject();
+    if (!o) {
+        cJSON_Delete(data);
+        return NULL;
+    }
     cJSON_AddStringToObject(o, "t", "res");
     cJSON_AddItemToObject(o, "id", id ? cJSON_Duplicate(id, true) : cJSON_CreateNull());
     cJSON_AddBoolToObject(o, "ok", ok);
@@ -561,31 +512,47 @@ static void send_res(const cJSON *id, bool ok, cJSON *data, const char *err)
         cJSON_Delete(data);
         cJSON_AddStringToObject(o, "error", err && *err ? err : "error");
     }
-    char *s = cJSON_PrintUnformatted(o);
-    cJSON_Delete(o);
-    if (s && strlen(s) > 16384) {
-        free(s);
-        send_res(id, false, NULL, "response exceeds 16 KiB");
-        return;
+    return o;
+}
+
+static void send_res(const cJSON *id, bool ok, cJSON *data, const char *err)
+{
+    cJSON *o = build_res(id, ok, data, err);
+    if (!o) return;
+    if (ok) {
+        char *probe = cJSON_PrintUnformatted(o);
+        bool too_large = probe && strlen(probe) > 16384;
+        free(probe);
+        if (too_large) {
+            cJSON_Delete(o);
+            o = build_res(id, false, NULL, "response exceeds 16 KiB");
+            if (!o) return;
+        }
     }
-    if (s) {
-        send_text(s, strlen(s));
-        free(s);
+    bool sent = publish_frame(o, true, false);
+    const char *rid = cJSON_GetStringValue(id);
+    if (!sent && rid && !strcmp(rid, s_inflight_id)) {
+        cJSON_Delete(s_last_receipt);
+        s_last_receipt = o;
+    } else {
+        cJSON_Delete(o);
     }
 }
 
 static void send_event_now(const char *name, cJSON *data)
 {
     cJSON *o = cJSON_CreateObject();
+    if (!o) {
+        cJSON_Delete(data);
+        return;
+    }
     cJSON_AddStringToObject(o, "t", "event");
     cJSON_AddStringToObject(o, "name", name);
     cJSON_AddItemToObject(o, "data", data ? data : cJSON_CreateObject());
-    char *s = cJSON_PrintUnformatted(o);
+    bool confirm = !strcmp(name, "install.received") || !strcmp(name, "install.done") ||
+                   !strcmp(name, "install.failed");
+    publish_frame(o, confirm, false);
     cJSON_Delete(o);
-    if (s) {
-        send_text(s, strlen(s));
-        free(s);
-    }
 }
 
 static esp_err_t run_cmd(const char *name, const cJSON *argv, cJSON *data, char *err, size_t errlen)
@@ -774,11 +741,14 @@ static void service_control(void)
         if (seq > s_last_sequence) {
             s_last_sequence = seq;
             strlcpy(s_inflight_id, id, sizeof(s_inflight_id));
-            free(s_last_receipt);
+            cJSON_Delete(s_last_receipt);
             s_last_receipt = NULL;
             handle_req(command);
         } else if (seq == s_last_sequence && !strcmp(id, s_inflight_id) && s_last_receipt) {
-            send_text(s_last_receipt, strlen(s_last_receipt));
+            if (publish_frame(s_last_receipt, true, false)) {
+                cJSON_Delete(s_last_receipt);
+                s_last_receipt = NULL;
+            }
         }
     }
     cJSON_Delete(frame);
@@ -915,12 +885,14 @@ esp_err_t eh_agent_start(void)
 #endif
     s_wake = xSemaphoreCreateBinary();
     if (!s_wake) goto fail;
+    s_txq = xQueueCreate(16, sizeof(tx_item_t));
+    s_message_rx = xQueueCreate(4, sizeof(char *));
+    if (!s_txq || !s_message_rx) goto fail;
     e = eh_nvs_init();
     if (e != ESP_OK) {
         ESP_LOGE(TAG, "nvs init: " EH_ERR_FMT, EH_ERR_ARG(e));
         goto fail;
     }
-    ensure_queues();
     for (int i = 0; i < 4; ++i) {
         snprintf(s_boot_id + 8*i, 9, "%08" PRIx32, esp_random());
     }
@@ -944,6 +916,14 @@ esp_err_t eh_agent_start(void)
     return ESP_OK;
 
 fail:
+    if (s_txq) {
+        vQueueDelete(s_txq);
+        s_txq = NULL;
+    }
+    if (s_message_rx) {
+        vQueueDelete(s_message_rx);
+        s_message_rx = NULL;
+    }
     if (s_wake) {
         vSemaphoreDelete(s_wake);
         s_wake = NULL;

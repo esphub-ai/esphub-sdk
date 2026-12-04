@@ -269,19 +269,28 @@ bool eh_iot_publish(cJSON *frame, bool confirm)
     if (!mqtt || !acks || !frame)
         return false;
     uint32_t mid = ++next_mid;
+    /* Replace envelope metadata in place so retrying a cached frame never duplicates keys. */
+    cJSON_DeleteItemFromObjectCaseSensitive(frame, "boot_id");
+    cJSON_DeleteItemFromObjectCaseSensitive(frame, "mid");
+    cJSON_DeleteItemFromObjectCaseSensitive(frame, "confirm");
     if (!cJSON_AddStringToObject(frame, "boot_id", boot))
         return false;
     if (!cJSON_AddNumberToObject(frame, "mid", mid) || (confirm && !cJSON_AddTrueToObject(frame, "confirm")))
         return false;
-    cJSON *envelope = cJSON_CreateObject();
-    if (!envelope || !cJSON_AddItemReferenceToObject(envelope, "frame", frame)) {
-        cJSON_Delete(envelope);
+    char *inner = cJSON_PrintUnformatted(frame);
+    if (!inner)
+        return false;
+    size_t inner_len = strlen(inner);
+    char *payload = malloc(inner_len + 12); /* {"frame":...}\0 */
+    if (!payload) {
+        free(inner);
         return false;
     }
-    char *payload = cJSON_PrintUnformatted(envelope);
-    cJSON_Delete(envelope);
-    if (!payload)
-        return false;
+    memcpy(payload, "{\"frame\":", 9);
+    memcpy(payload + 9, inner, inner_len);
+    payload[9 + inner_len] = '}';
+    payload[10 + inner_len] = '\0';
+    free(inner);
     const char *kind = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(frame, "t"));
     int qos = kind && !strcmp(kind, "message") ? 0 : 1;
     bool done = false;
