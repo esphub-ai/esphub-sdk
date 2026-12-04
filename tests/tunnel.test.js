@@ -49,6 +49,30 @@ function sendWsFrame(socket, opcode, payload = Buffer.alloc(0)) {
   socket.write(Buffer.concat([hdr, payload]));
 }
 
+// Send one binary message as RFC 6455 fragments (0x02 FIN=0, 0x00..., 0x00 FIN=1),
+// optionally interleaving a PING control frame after the first fragment.
+function sendWsFragments(socket, payload, parts, { pingAfterFirst = false } = {}) {
+  const size = Math.ceil(payload.length / parts);
+  const frames = [];
+  for (let i = 0; i < parts; i++) {
+    const piece = payload.subarray(i * size, Math.min(payload.length, (i + 1) * size));
+    const fin = i === parts - 1 ? 0x80 : 0x00;
+    const opcode = i === 0 ? 0x02 : 0x00;
+    let hdr;
+    if (piece.length < 126) {
+      hdr = Buffer.from([fin | opcode, piece.length]);
+    } else {
+      hdr = Buffer.alloc(4);
+      hdr[0] = fin | opcode;
+      hdr[1] = 126;
+      hdr.writeUInt16BE(piece.length, 2);
+    }
+    frames.push(hdr, piece);
+    if (i === 0 && pingAfterFirst) frames.push(Buffer.from([0x89, 4]), Buffer.from("ping"));
+  }
+  socket.write(Buffer.concat(frames));
+}
+
 function attachWsDecoder(socket, onFrame) {
   let buf = Buffer.alloc(0);
   socket.on("data", (chunk) => {
@@ -126,7 +150,7 @@ esp_err_t eh_hub_host(char *buf, size_t len);
   return exe;
 }
 
-test("eh_tunnel_enable enforces PSRAM, Kconfig, socket count, and clean OOM rollback", async (t) => {
+test("eh_tunnel_enable enforces PSRAM and no-PSRAM Kconfig, socket count, and clean OOM rollback", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "esphub-tunnel-checks-"));
   try {
     await t.test("succeeds with valid PSRAM/Kconfig and frees all preallocated buffers cleanly", () => {
@@ -142,11 +166,42 @@ test("eh_tunnel_enable enforces PSRAM, Kconfig, socket count, and clean OOM roll
       );
     });
 
-    await t.test("rejects non-PSRAM build (CONFIG_SPIRAM=0)", () => {
+    await t.test("rejects no-PSRAM build without CONFIG_MBEDTLS_CUSTOM_MEM_ALLOC", () => {
       const exe = compileHarness(dir, { CONFIG_SPIRAM: 0 });
       assert.throws(() => runTestBinary(exe, ["check", "3"], { encoding: "utf8" }), (err) =>
         String(err.stdout).includes("rc=ESP_ERR_NOT_SUPPORTED"),
       );
+    });
+
+    await t.test("rejects no-PSRAM build without CONFIG_MBEDTLS_DYNAMIC_BUFFER", () => {
+      const exe = compileHarness(dir, {
+        CONFIG_SPIRAM: 0,
+        CONFIG_MBEDTLS_CUSTOM_MEM_ALLOC: 1,
+        CONFIG_MBEDTLS_DYNAMIC_BUFFER: 0,
+      });
+      const out = runTestBinary(exe, ["check-sram"], { encoding: "utf8" });
+      assert.match(out, /rc=ESP_ERR_NOT_SUPPORTED mode=none/);
+    });
+
+    await t.test("no-PSRAM build keeps EH_TUNNEL_CONFIG_NO_PSRAM() buffers in internal SRAM (~8 KiB)", () => {
+      const exe = compileHarness(dir, {
+        CONFIG_SPIRAM: 0,
+        CONFIG_MBEDTLS_CUSTOM_MEM_ALLOC: 1,
+        CONFIG_LWIP_MAX_SOCKETS: 10,
+      });
+      const out = runTestBinary(exe, ["check-sram"], { encoding: "utf8" });
+      // 2 streams x 2048 B RX rings + (2048 + 5 + 64) B WS RX + (2048 + 5 + 64) B WS TX
+      assert.match(out, /rc=ESP_OK mode=SRAM buf_bytes=8330 spiram_used=0 allocs=4/);
+    });
+
+    await t.test("rejects a private TLS pool below 24 KiB on no-PSRAM builds", () => {
+      const exe = compileHarness(dir, {
+        CONFIG_SPIRAM: 0,
+        CONFIG_MBEDTLS_CUSTOM_MEM_ALLOC: 1,
+        CONFIG_LWIP_MAX_SOCKETS: 10,
+      });
+      assert.match(runTestBinary(exe, ["check-sram", "16384"], { encoding: "utf8" }), /rc=ESP_ERR_INVALID_ARG/);
+      assert.match(runTestBinary(exe, ["check-sram", "24576"], { encoding: "utf8" }), /rc=ESP_OK mode=SRAM/);
     });
 
     await t.test("rejects missing CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC", () => {
@@ -174,15 +229,21 @@ test("eh_tunnel_enable enforces PSRAM, Kconfig, socket count, and clean OOM roll
       );
     });
 
-    await t.test("rejects runtime board without working PSRAM", () => {
+    await t.test("rejects a PSRAM build whose board has no working PSRAM unless the SRAM path is configured", () => {
       const exe = compileHarness(dir);
       const out = runTestBinary(exe, ["no-psram-runtime"], { encoding: "utf8" });
-      assert.match(out, /runtime_psram_rejected=1/);
+      assert.match(out, /runtime_no_psram rc=ESP_ERR_NOT_SUPPORTED mode=none spiram_used=0/);
+    });
+
+    await t.test("falls back to internal SRAM when PSRAM is missing at runtime and the SRAM path is configured", () => {
+      const exe = compileHarness(dir, { CONFIG_MBEDTLS_CUSTOM_MEM_ALLOC: 1 });
+      const out = runTestBinary(exe, ["no-psram-runtime"], { encoding: "utf8" });
+      assert.match(out, /runtime_no_psram rc=ESP_OK mode=SRAM spiram_used=0/);
     });
 
     await t.test("rolls back partial pre-allocations cleanly on OOM with zero leaks", () => {
       const exe = compileHarness(dir);
-      for (const failAt of [1, 2, 3, 4, 5]) {
+      for (const failAt of [1, 2, 3, 4]) {
         const out = runTestBinary(exe, ["oom", String(failAt)], { encoding: "utf8" });
         assert.match(out, /oom_clean=1/);
       }
@@ -192,9 +253,9 @@ test("eh_tunnel_enable enforces PSRAM, Kconfig, socket count, and clean OOM roll
   }
 });
 
-test("production eh_tunnel.c proxies GET, 192 KiB flow-controlled POST/stream, concurrency limits, and idle close with ZERO runtime allocs", async () => {
+async function runLiveSessionTest({ rxWindow, txBytes, defines = {} }) {
   const dir = mkdtempSync(join(tmpdir(), "esphub-tunnel-live-"));
-  const exe = compileHarness(dir);
+  const exe = compileHarness(dir, defines);
 
   // 1. Local HTTP server simulating ESP32's esp_http_server on 127.0.0.1
   const localServer = http.createServer(async (req, res) => {
@@ -273,7 +334,7 @@ test("production eh_tunnel.c proxies GET, 192 KiB flow-controlled POST/stream, c
   await new Promise((r) => wsServer.listen(0, "127.0.0.1", r));
   const wsPort = wsServer.address().port;
 
-  // Spawn real C eh_tunnel.c with max_streams=2, rx_window=4096, idle_timeout=5s
+  // Spawn real C eh_tunnel.c with max_streams=2, the given rx_window / tx frame cap, idle_timeout=5s
   // Start with session-after-net-down to verify prior network loss never wedges new wakes.
   const proc = spawnTestBinary(
     exe,
@@ -285,8 +346,9 @@ test("production eh_tunnel.c proxies GET, 192 KiB flow-controlled POST/stream, c
       "tok_sim_123",
       String(localPort),
       "2",
-      "4096",
+      String(rxWindow),
       "5",
+      String(txBytes),
     ],
     { stdio: ["ignore", "pipe", "pipe"] },
   );
@@ -298,19 +360,19 @@ test("production eh_tunnel.c proxies GET, 192 KiB flow-controlled POST/stream, c
   try {
     await wsReady;
 
-    // A. Verify HELLO frame reports configured max_streams=2, rx_window=4096, local_port, idle=5
+    // A. Verify HELLO frame reports configured max_streams=2, rx_window, local_port, idle=5
     const helloEvt = await nextFrame();
     assert.equal(helloEvt.opcode, 0x02);
     assert.equal(helloEvt.frame.type, FRAME_HELLO);
     assert.equal(helloEvt.frame.sid, 0);
     assert.equal(helloEvt.frame.payload.readUInt8(0), 1);
     assert.equal(helloEvt.frame.payload.readUInt8(1), 2);
-    assert.equal(helloEvt.frame.payload.readUInt32BE(2), 4096);
+    assert.equal(helloEvt.frame.payload.readUInt32BE(2), rxWindow);
     assert.equal(helloEvt.frame.payload.readUInt16BE(6), localPort);
     assert.equal(helloEvt.frame.payload.readUInt16BE(8), 5);
 
     // Helper: run one request over the tunnel obeying rx_window credit
-    async function runStream(sid, rawRequest, { rxWindow = 4096, port = 0 } = {}) {
+    async function runStream(sid, rawRequest, { port = 0, fragmented = false } = {}) {
       const openPayload = Buffer.alloc(2);
       openPayload.writeUInt16BE(port, 0);
       sendWsFrame(wsSocket, 0x02, encodeTunnelFrame(FRAME_OPEN, sid, openPayload));
@@ -321,13 +383,16 @@ test("production eh_tunnel.c proxies GET, 192 KiB flow-controlled POST/stream, c
       let endSent = false;
       const received = [];
       let windowUpdatesSeen = 0;
+      let pongsSeen = 0;
       let unackedFromDevice = 0;
 
       const pumpSend = () => {
         if (!openOk) return;
         while (offset < rawRequest.length && credit > 0) {
           const take = Math.min(2048, credit, rawRequest.length - offset);
-          sendWsFrame(wsSocket, 0x02, encodeTunnelFrame(FRAME_DATA, sid, rawRequest.subarray(offset, offset + take)));
+          const dataFrame = encodeTunnelFrame(FRAME_DATA, sid, rawRequest.subarray(offset, offset + take));
+          if (fragmented) sendWsFragments(wsSocket, dataFrame, 3, { pingAfterFirst: true });
+          else sendWsFrame(wsSocket, 0x02, dataFrame);
           offset += take;
           credit -= take;
         }
@@ -339,6 +404,11 @@ test("production eh_tunnel.c proxies GET, 192 KiB flow-controlled POST/stream, c
 
       while (true) {
         const evt = await nextFrame();
+        if (evt.opcode === 0x0a) {
+          assert.equal(evt.payload.toString("utf8"), "ping");
+          pongsSeen++;
+          continue;
+        }
         assert.equal(evt.opcode, 0x02);
         const f = evt.frame;
         assert.equal(f.sid, sid);
@@ -350,6 +420,7 @@ test("production eh_tunnel.c proxies GET, 192 KiB flow-controlled POST/stream, c
           windowUpdatesSeen++;
           pumpSend();
         } else if (f.type === FRAME_DATA) {
+          assert.ok(f.payload.length <= txBytes, `device DATA frame ${f.payload.length}B exceeds tx cap ${txBytes}B`);
           received.push(f.payload);
           unackedFromDevice += f.payload.length;
           if (unackedFromDevice >= 8192) {
@@ -359,7 +430,7 @@ test("production eh_tunnel.c proxies GET, 192 KiB flow-controlled POST/stream, c
             unackedFromDevice = 0;
           }
         } else if (f.type === FRAME_END) {
-          return { raw: Buffer.concat(received), windowUpdatesSeen };
+          return { raw: Buffer.concat(received), windowUpdatesSeen, pongsSeen };
         } else if (f.type === FRAME_RST) {
           return { rst: f.payload.readUInt8(0) };
         }
@@ -373,7 +444,27 @@ test("production eh_tunnel.c proxies GET, 192 KiB flow-controlled POST/stream, c
     );
     assert.match(getRes.raw.toString("utf8"), /200 OK[\s\S]*hello from esp32/);
 
-    // C. Large 192 KiB POST upload through 4096B fixed rx_window (tests credit flow control!)
+    // B2. Fragmented WebSocket messages with an interleaved PING are reassembled in place
+    const fragBody = Buffer.alloc(3 * rxWindow + 123);
+    for (let i = 0; i < fragBody.length; i++) fragBody[i] = (i * 7 + 3) & 0xff;
+    const fragRes = await runStream(
+      9,
+      Buffer.concat([
+        Buffer.from(
+          `POST /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: ${fragBody.length}\r\nConnection: close\r\n\r\n`,
+        ),
+        fragBody,
+      ]),
+      { fragmented: true },
+    );
+    assert.ok(fragRes.pongsSeen >= 4, `expected PONGs for interleaved PINGs, got ${fragRes.pongsSeen}`);
+    assert.match(fragRes.raw.toString("utf8"), /200 OK/);
+    assert.ok(
+      fragRes.raw.toString("utf8").includes(createHash("sha256").update(fragBody).digest("hex")),
+      "fragmented POST body digest mismatch",
+    );
+
+    // C. Large 192 KiB POST upload through the fixed rx_window (tests credit flow control!)
     const bigBody = Buffer.alloc(192 * 1024);
     for (let i = 0; i < bigBody.length; i++) bigBody[i] = (i * 31) & 0xff;
     const expectedSha = createHash("sha256").update(bigBody).digest("hex");
@@ -460,7 +551,19 @@ test("production eh_tunnel.c proxies GET, 192 KiB flow-controlled POST/stream, c
     localServer.close();
     rmSync(dir, { recursive: true, force: true });
   }
-});
+}
+
+test("production eh_tunnel.c proxies GET, 192 KiB flow-controlled POST/stream, concurrency limits, and idle close with ZERO runtime allocs (PSRAM buffers)", () =>
+  runLiveSessionTest({ rxWindow: 4096, txBytes: 4096 }),
+);
+
+test("production eh_tunnel.c serves the same traffic with no-PSRAM 2 KiB SRAM buffers and ZERO runtime allocs", () =>
+  runLiveSessionTest({
+    rxWindow: 2048,
+    txBytes: 2048,
+    defines: { CONFIG_SPIRAM: 0, CONFIG_MBEDTLS_CUSTOM_MEM_ALLOC: 1, CONFIG_LWIP_MAX_SOCKETS: 10 },
+  }),
+);
 
 test("eh_tunnel exits dead sessions on keepalive timeout even with active keep-alive slots, and preempts on fresh wake", async () => {
   const dir = mkdtempSync(join(tmpdir(), "esphub-tunnel-recovery-"));

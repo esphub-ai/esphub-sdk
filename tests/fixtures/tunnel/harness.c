@@ -37,11 +37,13 @@ static int g_fail_alloc_on = 0; /* 1-based alloc index to fail, 0 = never */
 static int g_alloc_calls = 0;
 static int g_live_allocs = 0;
 static bool g_forbid_alloc = false;
+static uint32_t g_caps_seen = 0;
 
 static void *tracked_malloc(size_t n, uint32_t caps)
 {
-    assert((caps & MALLOC_CAP_SPIRAM) != 0);
+    assert((caps & (MALLOC_CAP_SPIRAM | MALLOC_CAP_INTERNAL)) != 0);
     assert(!g_forbid_alloc && "Unexpected runtime allocation after eh_tunnel_enable()");
+    g_caps_seen |= caps;
     g_alloc_calls++;
     if (g_fail_alloc_on > 0 && g_alloc_calls == g_fail_alloc_on) return NULL;
     void *p = malloc(n);
@@ -51,8 +53,9 @@ static void *tracked_malloc(size_t n, uint32_t caps)
 
 static void *tracked_calloc(size_t count, size_t size, uint32_t caps)
 {
-    assert((caps & MALLOC_CAP_SPIRAM) != 0);
+    assert((caps & (MALLOC_CAP_SPIRAM | MALLOC_CAP_INTERNAL)) != 0);
     assert(!g_forbid_alloc && "Unexpected runtime allocation after eh_tunnel_enable()");
+    g_caps_seen |= caps;
     g_alloc_calls++;
     if (g_fail_alloc_on > 0 && g_alloc_calls == g_fail_alloc_on) return NULL;
     void *p = calloc(count, size);
@@ -155,7 +158,7 @@ int main(int argc, char **argv)
 {
     signal(SIGPIPE, SIG_IGN);
     if (argc < 2) {
-        fprintf(stderr, "usage: %s <check|oom|no-psram-runtime|session> ...\n", argv[0]);
+        fprintf(stderr, "usage: %s <check|check-sram|oom|no-psram-runtime|session> ...\n", argv[0]);
         return 2;
     }
 
@@ -204,18 +207,39 @@ int main(int argc, char **argv)
     }
 
     if (strcmp(argv[1], "no-psram-runtime") == 0) {
+        /* CONFIG_SPIRAM=y, but the board reports no PSRAM at runtime. */
         g_spiram_total = 0;
         eh_tunnel_config_t cfg = EH_TUNNEL_CONFIG_DEFAULT();
         esp_err_t r = eh_tunnel_enable(&cfg);
-        assert(r == ESP_ERR_NOT_SUPPORTED);
+        const char *mode = r == ESP_OK ? (s_using_internal_ram ? "SRAM" : "PSRAM") : "none";
+        bool spiram_used = (g_caps_seen & MALLOC_CAP_SPIRAM) != 0;
+        if (r == ESP_OK) assert(eh_tunnel_disable() == ESP_OK);
         assert(g_live_allocs == 0);
-        printf("runtime_psram_rejected=1\n");
+        printf("runtime_no_psram rc=%s mode=%s spiram_used=%d\n", esp_err_to_name(r), mode, spiram_used);
+        return 0;
+    }
+
+    if (strcmp(argv[1], "check-sram") == 0) {
+        /* No-PSRAM build: EH_TUNNEL_CONFIG_NO_PSRAM() must stay in internal SRAM. */
+        eh_tunnel_config_t cfg = EH_TUNNEL_CONFIG_NO_PSRAM();
+        if (argc >= 3) cfg.tls_pool_bytes = (uint32_t)atoi(argv[2]);
+        esp_err_t r = eh_tunnel_enable(&cfg);
+        size_t buf_bytes = 0;
+        const char *mode = "none";
+        if (r == ESP_OK) {
+            buf_bytes = (size_t)cfg.max_streams * cfg.stream_rx_buf_bytes + s_ws_rx_buf_bytes + s_ws_tx_buf_bytes;
+            mode = s_using_internal_ram ? "SRAM" : "PSRAM";
+            assert(eh_tunnel_disable() == ESP_OK);
+        }
+        assert(g_live_allocs == 0);
+        printf("rc=%s mode=%s buf_bytes=%zu spiram_used=%d allocs=%d\n", esp_err_to_name(r), mode, buf_bytes,
+               (g_caps_seen & MALLOC_CAP_SPIRAM) != 0, g_alloc_calls);
         return 0;
     }
 
     if (strcmp(argv[1], "session") == 0 || strcmp(argv[1], "session-after-net-down") == 0 ||
         strcmp(argv[1], "session-preempt-wake") == 0) {
-        /* args: ws_host ws_port ws_path token local_port max_streams rx_window idle_sec */
+        /* args: ws_host ws_port ws_path token local_port max_streams rx_window idle_sec [tx_bytes] */
         assert(argc >= 10);
         bool pre_abort = strcmp(argv[1], "session-after-net-down") == 0;
         bool preempt_wake = strcmp(argv[1], "session-preempt-wake") == 0;
@@ -232,7 +256,7 @@ int main(int argc, char **argv)
             .local_port = local_port,
             .max_streams = max_streams,
             .stream_rx_buf_bytes = rx_window,
-            .stream_tx_buf_bytes = 4096,
+            .stream_tx_buf_bytes = argc >= 11 ? (uint32_t)atoi(argv[10]) : 4096,
             .idle_timeout_sec = idle_sec,
         };
         esp_err_t r = eh_tunnel_enable(&cfg);
