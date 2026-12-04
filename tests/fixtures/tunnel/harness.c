@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include <assert.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -141,6 +142,15 @@ typedef struct esp_http_client *esp_http_client_handle_t;
 #include "src/eh_tunnel.c"
 #undef free
 
+static void *delayed_wake_thread(void *arg)
+{
+    int delay_ms = *(int *)arg;
+    struct timespec ts = { .tv_sec = delay_ms / 1000, .tv_nsec = (delay_ms % 1000) * 1000000L };
+    nanosleep(&ts, NULL);
+    eh_tunnel_wake("tok_preempt_new", "/api/device/tunnel/dev-1");
+    return NULL;
+}
+
 int main(int argc, char **argv)
 {
     signal(SIGPIPE, SIG_IGN);
@@ -203,10 +213,12 @@ int main(int argc, char **argv)
         return 0;
     }
 
-    if (strcmp(argv[1], "session") == 0 || strcmp(argv[1], "session-after-net-down") == 0) {
+    if (strcmp(argv[1], "session") == 0 || strcmp(argv[1], "session-after-net-down") == 0 ||
+        strcmp(argv[1], "session-preempt-wake") == 0) {
         /* args: ws_host ws_port ws_path token local_port max_streams rx_window idle_sec */
         assert(argc >= 10);
         bool pre_abort = strcmp(argv[1], "session-after-net-down") == 0;
+        bool preempt_wake = strcmp(argv[1], "session-preempt-wake") == 0;
         const char *ws_host = argv[2];
         uint16_t ws_port = (uint16_t)atoi(argv[3]);
         const char *ws_path = argv[4];
@@ -237,15 +249,25 @@ int main(int argc, char **argv)
             eh_tunnel_on_network_down();
         }
 
+        pthread_t wake_tid;
+        int wake_delay_ms = 250;
+        if (preempt_wake) {
+            assert(pthread_create(&wake_tid, NULL, delayed_wake_thread, &wake_delay_ms) == 0);
+        }
+
         char host_hdr[128];
         snprintf(host_hdr, sizeof(host_hdr), "%s:%u", ws_host, (unsigned)ws_port);
         run_tunnel_session(ws_host, ws_port, host_hdr, ws_path, token);
+
+        if (preempt_wake) {
+            pthread_join(wake_tid, NULL);
+        }
 
         assert(g_alloc_calls == allocs_before);
         g_forbid_alloc = false;
         assert(eh_tunnel_disable() == ESP_OK);
         assert(g_live_allocs == 0);
-        printf("session_ok=1 runtime_allocs=0 live_after_disable=0\n");
+        printf("session_ok=1 runtime_allocs=0 live_after_disable=0\n%s", g_logs);
         return 0;
     }
 
