@@ -91,16 +91,24 @@ void eh_event(const char *name, const char *json);
  *
  * On-demand wake-to-tunnel: while idle no WebSocket/TLS session is held open so sleep
  * is unaffected. All stream buffers and task resources are pre-allocated up front in
- * eh_tunnel_enable(), which fails fast if PSRAM / Kconfig / socket prerequisites are
- * not met. v1 requires PSRAM (CONFIG_SPIRAM=y and CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y),
- * CONFIG_LWIP_NETIF_LOOPBACK=y, CONFIG_MBEDTLS_SSL_IN_CONTENT_LEN >= 16384, and
- * CONFIG_LWIP_MAX_SOCKETS >= 6 + 2 * max_streams. */
+ * eh_tunnel_enable(), which fails fast if memory / Kconfig / socket prerequisites are
+ * not met. Every build needs CONFIG_LWIP_NETIF_LOOPBACK=y,
+ * CONFIG_MBEDTLS_SSL_IN_CONTENT_LEN >= 16384 and CONFIG_LWIP_MAX_SOCKETS >= 6 + 2 * max_streams.
+ *
+ * With PSRAM: buffers live in PSRAM; requires CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y.
+ *
+ * Without PSRAM (ESP32-C3/C6/H2, S3 without PSRAM): use EH_TUNNEL_CONFIG_NO_PSRAM() and
+ * CONFIG_MBEDTLS_CUSTOM_MEM_ALLOC=y + CONFIG_MBEDTLS_DYNAMIC_BUFFER=y. eh_tunnel_enable()
+ * reserves ~8 KiB of buffers, a 6 KiB task stack and a private tls_pool_bytes mbedTLS pool
+ * in internal SRAM at boot (~47 KiB total by default). Only the tunnel task allocates from
+ * that pool, so the tunnel TLS handshake never draws from the application heap. */
 typedef struct {
     uint16_t local_port;          /* Local TCP/HTTP port on 127.0.0.1 (default 80) */
     uint8_t max_streams;          /* Concurrent stream slots 1..8 (default 3); reported to Hub DO */
     uint32_t stream_rx_buf_bytes; /* Pre-allocated RX ring buffer & flow-control window per stream (default 8192) */
-    uint32_t stream_tx_buf_bytes; /* Pre-allocated TX buffer per stream (default 4096) */
+    uint32_t stream_tx_buf_bytes; /* Max TX frame payload bytes (default 4096 PSRAM / 2048 SRAM) */
     uint32_t idle_timeout_sec;    /* Close idle tunnel WSS after N seconds with 0 streams (default 300) */
+    uint32_t tls_pool_bytes;      /* Private mbedTLS pool in internal SRAM when no PSRAM (0 = default 32 KiB, min 24 KiB) */
 } eh_tunnel_config_t;
 
 #define EH_TUNNEL_CONFIG_DEFAULT()         \
@@ -110,11 +118,24 @@ typedef struct {
         .stream_rx_buf_bytes = 8192,       \
         .stream_tx_buf_bytes = 4096,       \
         .idle_timeout_sec = 300,           \
+        .tls_pool_bytes = 0,               \
+    })
+
+#define EH_TUNNEL_CONFIG_NO_PSRAM()        \
+    ((eh_tunnel_config_t){                 \
+        .local_port = 80,                  \
+        .max_streams = 2,                  \
+        .stream_rx_buf_bytes = 2048,       \
+        .stream_tx_buf_bytes = 2048,       \
+        .idle_timeout_sec = 300,           \
+        .tls_pool_bytes = 32768,           \
     })
 
 esp_err_t eh_tunnel_enable(const eh_tunnel_config_t *cfg);
 esp_err_t eh_tunnel_disable(void);
 bool eh_tunnel_active(void);
+/* Write a JSON snapshot of tunnel buffer, TLS pool and task stack usage into buf. */
+void eh_tunnel_debug_stats(char *buf, size_t len);
 
 #ifdef __cplusplus
 }

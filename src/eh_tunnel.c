@@ -30,6 +30,7 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_random.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 #include "esp_tls.h"
 #include "freertos/FreeRTOS.h"
@@ -37,6 +38,8 @@
 #include "freertos/task.h"
 #include "lwip/netdb.h"
 #include "lwip/sockets.h"
+#include "mbedtls/platform.h"
+#include "multi_heap.h"
 #endif
 
 #include "eh_priv.h"
@@ -54,7 +57,12 @@
 #define EH_TUNNEL_MIN_IDLE_SEC 5
 #define EH_TUNNEL_MAX_IDLE_SEC 3600
 #define EH_TUNNEL_MAX_FRAME_PAYLOAD 16384
-#define EH_TUNNEL_WS_BUF_BYTES (EH_TUNNEL_MAX_FRAME_PAYLOAD + EH_TUNNEL_HDR_BYTES + 64)
+#define EH_TUNNEL_WS_OVERHEAD_BYTES 64
+#define EH_TUNNEL_WS_RX_MIN_BYTES 2048
+#define EH_TUNNEL_WS_TX_MIN_BYTES 1024
+#define EH_TUNNEL_TX_DATA_OFFSET 13 /* 8B max WS hdr+mask + 5B tunnel hdr */
+#define EH_TUNNEL_DEFAULT_TLS_POOL_BYTES 32768U
+#define EH_TUNNEL_MIN_TLS_POOL_BYTES 24576U
 #define EH_TUNNEL_PEER_INITIAL_CREDIT 65536U
 #define EH_TUNNEL_TASK_STACK 6144
 #define EH_TUNNEL_SELECT_POLL_MS 100
@@ -102,7 +110,6 @@ typedef struct {
     size_t rx_head;
     size_t rx_len;
     uint32_t rx_acked_pending;
-    uint8_t *tx_buf;
     uint32_t peer_credit;
 } tunnel_slot_t;
 
@@ -127,8 +134,12 @@ static eh_tunnel_config_t s_cfg;
 static tunnel_slot_t *s_slots;
 static uint8_t *s_slot_slab;
 static uint8_t *s_ws_rx_buf;
-static uint8_t *s_ws_msg_buf;
 static uint8_t *s_ws_tx_buf;
+static size_t s_ws_rx_buf_bytes;
+static size_t s_ws_tx_buf_bytes;
+static size_t s_ws_max_rx_payload;
+static size_t s_ws_max_tx_payload;
+static bool s_using_internal_ram;
 
 /* Wake latch (written by eh_agent task on MQTT wake, read by tunnel task). */
 static char s_wake_token[128];
@@ -140,6 +151,97 @@ static SemaphoreHandle_t s_wake_sem;
 static SemaphoreHandle_t s_stopped_sem;
 static SemaphoreHandle_t s_lock;
 static TaskHandle_t s_task;
+
+/* Private multi_heap pool isolating tunnel_task mbedTLS allocations on no-PSRAM boards. */
+static uint8_t *s_tls_pool_raw;
+static size_t s_tls_pool_size;
+static multi_heap_handle_t s_tls_heap;
+static SemaphoreHandle_t s_tls_pool_lock;
+static bool s_tls_hook_installed;
+static uint32_t s_tls_alloc_cnt;
+static uint32_t s_tls_fail_cnt;
+static size_t s_tls_max_single;
+static size_t s_tls_peak_multi_heap;
+static size_t s_tls_handshake_peak_multi_heap;
+static size_t s_stack_min_free_bytes;
+
+static bool ptr_in_tls_pool(const void *p)
+{
+    if (!p || !s_tls_pool_raw) return false;
+    uintptr_t a = (uintptr_t)p;
+    uintptr_t base = (uintptr_t)s_tls_pool_raw;
+    return a >= base && a < base + s_tls_pool_size;
+}
+
+static void *tunnel_mbedtls_calloc(size_t n, size_t size)
+{
+    size_t total;
+    if (__builtin_mul_overflow(n, size, &total)) return NULL;
+    if (s_tls_heap && s_task && xTaskGetCurrentTaskHandle() == s_task) {
+        void *p = NULL;
+        if (s_tls_pool_lock) xSemaphoreTake(s_tls_pool_lock, portMAX_DELAY);
+        if (s_tls_heap) {
+            p = multi_heap_malloc(s_tls_heap, total);
+            s_tls_alloc_cnt++;
+            if (p) {
+                if (total > s_tls_max_single) s_tls_max_single = total;
+                multi_heap_info_t info;
+                multi_heap_get_info(s_tls_heap, &info);
+                size_t used = s_tls_pool_size > info.minimum_free_bytes
+                                  ? s_tls_pool_size - info.minimum_free_bytes
+                                  : 0;
+                if (used > s_tls_peak_multi_heap) s_tls_peak_multi_heap = used;
+            } else {
+                s_tls_fail_cnt++;
+            }
+        }
+        if (s_tls_pool_lock) xSemaphoreGive(s_tls_pool_lock);
+        if (p) memset(p, 0, total);
+        return p;
+    }
+    return heap_caps_calloc(n, size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+}
+
+static void tunnel_mbedtls_free(void *ptr)
+{
+    if (!ptr) return;
+    if (ptr_in_tls_pool(ptr)) {
+        if (s_tls_pool_lock) xSemaphoreTake(s_tls_pool_lock, portMAX_DELAY);
+        if (s_tls_heap) multi_heap_free(s_tls_heap, ptr);
+        if (s_tls_pool_lock) xSemaphoreGive(s_tls_pool_lock);
+        return;
+    }
+    free(ptr);
+}
+
+static void log_mem_stage(const char *stage)
+{
+    size_t g_free = esp_get_free_internal_heap_size();
+    size_t g_min = esp_get_minimum_free_heap_size();
+    size_t g_largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    size_t pool_cur = 0, pool_min_free = 0, pool_largest = 0;
+    if (s_tls_heap && s_tls_pool_lock) {
+        xSemaphoreTake(s_tls_pool_lock, portMAX_DELAY);
+        if (s_tls_heap) {
+            multi_heap_info_t info;
+            multi_heap_get_info(s_tls_heap, &info);
+            pool_cur = info.total_allocated_bytes;
+            pool_min_free = info.minimum_free_bytes;
+            pool_largest = info.largest_free_block;
+        }
+        xSemaphoreGive(s_tls_pool_lock);
+    }
+    UBaseType_t hwm_words = s_task ? uxTaskGetStackHighWaterMark(s_task) : 0;
+    size_t hwm_bytes = (size_t)hwm_words * sizeof(StackType_t);
+    if (s_task && (s_stack_min_free_bytes == 0 || hwm_bytes < s_stack_min_free_bytes)) {
+        s_stack_min_free_bytes = hwm_bytes;
+    }
+    ESP_LOGI(TAG,
+             "tunnel_mem[%s]: global(free=%zu min=%zu largest=%zu) tls_pool(size=%zu cur=%zu peak=%zu hs_peak=%zu min_free=%zu largest=%zu max1=%zu allocs=%" PRIu32 " fails=%" PRIu32 ") stack_free=%zu",
+             stage, g_free, g_min, g_largest, s_tls_pool_size, pool_cur, s_tls_peak_multi_heap,
+             s_tls_handshake_peak_multi_heap, pool_min_free, pool_largest, s_tls_max_single,
+             s_tls_alloc_cnt, s_tls_fail_cnt, hwm_bytes);
+}
 #endif
 
 static bool session_aborted(void)
@@ -372,7 +474,7 @@ static void ws_set_nonblocking(int fd)
 
 static bool ws_send_frame(ws_conn_t *c, uint8_t opcode, const uint8_t *payload, size_t len)
 {
-    if (!c->connected || len > EH_TUNNEL_MAX_FRAME_PAYLOAD + EH_TUNNEL_HDR_BYTES) return false;
+    if (!c->connected || len > s_ws_max_tx_payload + EH_TUNNEL_HDR_BYTES) return false;
     uint8_t *out = s_ws_tx_buf;
     size_t pos = 0;
     out[pos++] = (uint8_t)(0x80 | (opcode & 0x0f));
@@ -394,38 +496,41 @@ static bool ws_send_frame(ws_conn_t *c, uint8_t opcode, const uint8_t *payload, 
     return ws_transport_write_all(c, out, pos) == (ssize_t)pos;
 }
 
-static bool ws_send_tunnel(ws_conn_t *c, uint8_t type, uint32_t sid, const uint8_t *payload, size_t len)
+/* Send a tunnel frame whose payload of `len` bytes is ALREADY placed at s_ws_tx_buf + EH_TUNNEL_TX_DATA_OFFSET. */
+static bool ws_send_tunnel_inplace(ws_conn_t *c, uint8_t type, uint32_t sid, size_t len)
 {
-    if (len > EH_TUNNEL_MAX_FRAME_PAYLOAD) return false;
-    /* Build 5B tunnel header + payload at the end of s_ws_tx_buf? Better: stack tiny header
-     * when len==0, or write directly into s_ws_tx_buf after WS header! */
-    if (!c->connected) return false;
+    if (!c->connected || len > s_ws_max_tx_payload) return false;
     size_t total = EH_TUNNEL_HDR_BYTES + len;
     uint8_t *out = s_ws_tx_buf;
-    size_t pos = 0;
-    out[pos++] = 0x82; /* FIN=1, opcode=binary */
+    size_t hdr_start;
     if (total < 126) {
-        out[pos++] = (uint8_t)(0x80 | total);
+        hdr_start = 2;
+        out[2] = 0x82; /* FIN=1, opcode=binary */
+        out[3] = (uint8_t)(0x80 | total);
     } else {
-        out[pos++] = (uint8_t)(0x80 | 126);
-        be16_put(out + pos, (uint16_t)total);
-        pos += 2;
+        hdr_start = 0;
+        out[0] = 0x82;
+        out[1] = (uint8_t)(0x80 | 126);
+        be16_put(out + 2, (uint16_t)total);
     }
     uint8_t mask[4];
     esp_fill_random(mask, sizeof(mask));
-    memcpy(out + pos, mask, 4);
-    pos += 4;
-    uint8_t hdr[EH_TUNNEL_HDR_BYTES];
-    hdr[0] = type;
-    be32_put(hdr + 1, sid);
-    for (size_t i = 0; i < EH_TUNNEL_HDR_BYTES; i++) {
-        out[pos + i] = hdr[i] ^ mask[i & 3];
+    memcpy(out + 4, mask, 4);
+    out[8] = type;
+    be32_put(out + 9, sid);
+    uint8_t *body = out + 8;
+    for (size_t i = 0; i < total; i++) {
+        body[i] ^= mask[i & 3];
     }
-    for (size_t i = 0; i < len; i++) {
-        out[pos + EH_TUNNEL_HDR_BYTES + i] = payload[i] ^ mask[(EH_TUNNEL_HDR_BYTES + i) & 3];
-    }
-    pos += total;
-    return ws_transport_write_all(c, out, pos) == (ssize_t)pos;
+    return ws_transport_write_all(c, out + hdr_start, (8 - hdr_start) + total) ==
+           (ssize_t)((8 - hdr_start) + total);
+}
+
+static bool ws_send_tunnel(ws_conn_t *c, uint8_t type, uint32_t sid, const uint8_t *payload, size_t len)
+{
+    if (len > s_ws_max_tx_payload) return false;
+    if (len > 0) memcpy(s_ws_tx_buf + EH_TUNNEL_TX_DATA_OFFSET, payload, len);
+    return ws_send_tunnel_inplace(c, type, sid, len);
 }
 
 static bool ws_send_hello(ws_conn_t *c)
@@ -461,7 +566,7 @@ static bool ws_handshake(ws_conn_t *c, const char *host_header, const char *path
     char ws_key[32];
     base64_encode_small(nonce, sizeof(nonce), ws_key);
 
-    int req_len = snprintf((char *)s_ws_tx_buf, EH_TUNNEL_WS_BUF_BYTES,
+    int req_len = snprintf((char *)s_ws_tx_buf, s_ws_tx_buf_bytes,
                            "GET %s?token=%s HTTP/1.1\r\n"
                            "Host: %s\r\n"
                            "Upgrade: websocket\r\n"
@@ -469,11 +574,11 @@ static bool ws_handshake(ws_conn_t *c, const char *host_header, const char *path
                            "Sec-WebSocket-Key: %s\r\n"
                            "Sec-WebSocket-Version: 13\r\n\r\n",
                            path, token, host_header, ws_key);
-    if (req_len <= 0 || (size_t)req_len >= EH_TUNNEL_WS_BUF_BYTES) return false;
+    if (req_len <= 0 || (size_t)req_len >= s_ws_tx_buf_bytes) return false;
     if (ws_transport_write_all(c, s_ws_tx_buf, (size_t)req_len) != req_len) return false;
 
     size_t got = 0;
-    const size_t max_hdr = 4096;
+    const size_t max_hdr = s_ws_rx_buf_bytes < 4096 ? s_ws_rx_buf_bytes : 4096;
     int64_t deadline = monotonic_us() + (int64_t)EH_TUNNEL_CONNECT_TIMEOUT_MS * 1000;
     while (got < max_hdr) {
         if (session_aborted() || monotonic_us() > deadline)
@@ -700,11 +805,12 @@ static bool handle_tunnel_frame(ws_conn_t *c, const uint8_t *buf, size_t len,
     return true;
 }
 
-/* Parse zero or more complete RFC 6455 frames from s_ws_rx_buf[0..*rx_len]. */
+/* Parse zero or more complete RFC 6455 frames from s_ws_rx_buf[*frag_len..*rx_len].
+ * Fragmented messages are reassembled in-place at s_ws_rx_buf[0..*frag_len), eliminating s_ws_msg_buf. */
 static bool ws_drain_frames(ws_conn_t *c, size_t *rx_len, size_t *frag_len, uint8_t *frag_opcode,
                             int64_t *last_act, int64_t *last_rx)
 {
-    size_t consumed = 0;
+    size_t consumed = *frag_len;
     while (*rx_len - consumed >= 2) {
         const uint8_t *p = s_ws_rx_buf + consumed;
         size_t avail = *rx_len - consumed;
@@ -725,7 +831,7 @@ static bool ws_drain_frames(ws_conn_t *c, size_t *rx_len, size_t *frag_len, uint
             hdr = 10;
         }
         if (masked) hdr += 4;
-        if (plen > EH_TUNNEL_MAX_FRAME_PAYLOAD + EH_TUNNEL_HDR_BYTES) return false;
+        if (plen > s_ws_max_rx_payload + EH_TUNNEL_HDR_BYTES) return false;
         if (avail < hdr + (size_t)plen) break;
 
         uint8_t *body = s_ws_rx_buf + consumed + hdr;
@@ -761,11 +867,11 @@ static bool ws_drain_frames(ws_conn_t *c, size_t *rx_len, size_t *frag_len, uint
             if (fin && *frag_len == 0) {
                 if (!handle_tunnel_frame(c, body, (size_t)plen, last_act, last_rx)) return false;
             } else {
-                if (*frag_len + (size_t)plen > EH_TUNNEL_WS_BUF_BYTES) return false;
-                memcpy(s_ws_msg_buf + *frag_len, body, (size_t)plen);
+                if (*frag_len + (size_t)plen > s_ws_max_rx_payload + EH_TUNNEL_HDR_BYTES) return false;
+                memmove(s_ws_rx_buf + *frag_len, body, (size_t)plen);
                 *frag_len += (size_t)plen;
                 if (fin) {
-                    bool ok = handle_tunnel_frame(c, s_ws_msg_buf, *frag_len, last_act, last_rx);
+                    bool ok = handle_tunnel_frame(c, s_ws_rx_buf, *frag_len, last_act, last_rx);
                     *frag_len = 0;
                     *frag_opcode = 0;
                     if (!ok) return false;
@@ -773,10 +879,10 @@ static bool ws_drain_frames(ws_conn_t *c, size_t *rx_len, size_t *frag_len, uint
             }
         }
     }
-    if (consumed > 0) {
+    if (consumed > *frag_len) {
         size_t remain = *rx_len - consumed;
-        if (remain > 0) memmove(s_ws_rx_buf, s_ws_rx_buf + consumed, remain);
-        *rx_len = remain;
+        if (remain > 0) memmove(s_ws_rx_buf + *frag_len, s_ws_rx_buf + consumed, remain);
+        *rx_len = *frag_len + remain;
     }
     return true;
 }
@@ -794,10 +900,20 @@ static void run_tunnel_session(const char *host, uint16_t port, const char *host
 
     ws_conn_t conn = {0};
     conn.fd = -1;
+#ifndef EH_TUNNEL_HOST_SIM
+    log_mem_stage("before_tls");
+#endif
     if (!ws_transport_connect(&conn, host, port)) {
         ESP_LOGW(TAG, "tunnel connect failed to %s:%u", host, (unsigned)port);
+#ifndef EH_TUNNEL_HOST_SIM
+        log_mem_stage("tls_connect_failed");
+#endif
         return;
     }
+#ifndef EH_TUNNEL_HOST_SIM
+    s_tls_handshake_peak_multi_heap = s_tls_peak_multi_heap;
+    log_mem_stage("after_tls_handshake");
+#endif
     size_t rx_len = 0;
     if (!ws_handshake(&conn, host_header, path, token, &rx_len)) {
         ws_transport_close(&conn);
@@ -864,7 +980,7 @@ static void run_tunnel_session(const char *host, uint16_t port, const char *host
 
         /* Drain already-buffered TLS data immediately before sleeping in select(). */
         if (ws_transport_has_buffered(&conn)) {
-            ssize_t n = ws_transport_read(&conn, s_ws_rx_buf + rx_len, EH_TUNNEL_WS_BUF_BYTES - rx_len);
+            ssize_t n = ws_transport_read(&conn, s_ws_rx_buf + rx_len, s_ws_rx_buf_bytes - rx_len);
             if (n < 0) break;
             if (n > 0) {
                 rx_len += (size_t)n;
@@ -913,7 +1029,7 @@ static void run_tunnel_session(const char *host, uint16_t port, const char *host
         /* 1. Handle inbound WebSocket bytes from Hub DO. Re-enter loop if any frames
          * were drained so step 2 never inspects stale fd_set bits for recycled local fds. */
         if (FD_ISSET(conn.fd, &rfds)) {
-            ssize_t n = ws_transport_read(&conn, s_ws_rx_buf + rx_len, EH_TUNNEL_WS_BUF_BYTES - rx_len);
+            ssize_t n = ws_transport_read(&conn, s_ws_rx_buf + rx_len, s_ws_rx_buf_bytes - rx_len);
             if (n < 0) break;
             if (n > 0) {
                 rx_len += (size_t)n;
@@ -960,14 +1076,13 @@ static void run_tunnel_session(const char *host, uint16_t port, const char *host
             }
 
             if (s->active && s->fd >= 0 && !s->connecting && s->peer_credit > 0 && FD_ISSET(s->fd, &rfds)) {
-                size_t want = s_cfg.stream_tx_buf_bytes;
+                size_t want = s_ws_max_tx_payload;
                 if (want > s->peer_credit) want = s->peer_credit;
-                if (want > EH_TUNNEL_MAX_FRAME_PAYLOAD) want = EH_TUNNEL_MAX_FRAME_PAYLOAD;
-                ssize_t n = recv(s->fd, s->tx_buf, want, 0);
+                ssize_t n = recv(s->fd, s_ws_tx_buf + EH_TUNNEL_TX_DATA_OFFSET, want, 0);
                 if (n > 0) {
                     last_activity = monotonic_us();
                     s->peer_credit -= (uint32_t)n;
-                    if (!ws_send_tunnel(&conn, FRAME_DATA, s->sid, s->tx_buf, (size_t)n)) {
+                    if (!ws_send_tunnel_inplace(&conn, FRAME_DATA, s->sid, (size_t)n)) {
                         ws_broken = true;
                     }
                 } else if (n == 0) {
@@ -990,6 +1105,9 @@ done:
     ws_transport_close(&conn);
     atomic_store(&s_tunnel_active, false);
     ESP_LOGI(TAG, "tunnel disconnected");
+#ifndef EH_TUNNEL_HOST_SIM
+    log_mem_stage("after_disconnect");
+#endif
 }
 
 #ifndef EH_TUNNEL_HOST_SIM
@@ -1034,13 +1152,24 @@ static void free_preallocated(void)
     s_slot_slab = NULL;
     free(s_ws_rx_buf);
     s_ws_rx_buf = NULL;
-    free(s_ws_msg_buf);
-    s_ws_msg_buf = NULL;
     free(s_ws_tx_buf);
     s_ws_tx_buf = NULL;
+    s_ws_rx_buf_bytes = 0;
+    s_ws_tx_buf_bytes = 0;
+    s_ws_max_rx_payload = 0;
+    s_ws_max_tx_payload = 0;
+#ifndef EH_TUNNEL_HOST_SIM
+    if (s_tls_pool_lock) xSemaphoreTake(s_tls_pool_lock, portMAX_DELAY);
+    s_tls_heap = NULL;
+    free(s_tls_pool_raw);
+    s_tls_pool_raw = NULL;
+    s_tls_pool_size = 0;
+    if (s_tls_pool_lock) xSemaphoreGive(s_tls_pool_lock);
+#endif
+    s_using_internal_ram = false;
 }
 
-static esp_err_t validate_prerequisites(const eh_tunnel_config_t *cfg)
+static esp_err_t validate_prerequisites(const eh_tunnel_config_t *cfg, bool *use_internal)
 {
     if (cfg->local_port == 0) return ESP_ERR_INVALID_ARG;
     if (cfg->max_streams < EH_TUNNEL_MIN_STREAMS || cfg->max_streams > EH_TUNNEL_MAX_STREAMS)
@@ -1055,12 +1184,6 @@ static esp_err_t validate_prerequisites(const eh_tunnel_config_t *cfg)
 #if !defined(CONFIG_LWIP_NETIF_LOOPBACK) || !CONFIG_LWIP_NETIF_LOOPBACK
     ESP_LOGE(TAG, "eh_tunnel requires CONFIG_LWIP_NETIF_LOOPBACK=y");
     return ESP_ERR_NOT_SUPPORTED;
-#elif !defined(CONFIG_SPIRAM) || !CONFIG_SPIRAM
-    ESP_LOGE(TAG, "eh_tunnel v1 requires PSRAM (CONFIG_SPIRAM=y)");
-    return ESP_ERR_NOT_SUPPORTED;
-#elif !defined(CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC) || !CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC
-    ESP_LOGE(TAG, "eh_tunnel v1 requires CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y");
-    return ESP_ERR_NOT_SUPPORTED;
 #elif defined(CONFIG_MBEDTLS_SSL_IN_CONTENT_LEN) && CONFIG_MBEDTLS_SSL_IN_CONTENT_LEN < 16384
     ESP_LOGE(TAG, "eh_tunnel requires CONFIG_MBEDTLS_SSL_IN_CONTENT_LEN >= 16384");
     return ESP_ERR_NOT_SUPPORTED;
@@ -1074,16 +1197,37 @@ static esp_err_t validate_prerequisites(const eh_tunnel_config_t *cfg)
     }
 #endif
 
-#if !defined(CONFIG_MBEDTLS_DYNAMIC_BUFFER) || !CONFIG_MBEDTLS_DYNAMIC_BUFFER
-    ESP_LOGW(TAG, "CONFIG_MBEDTLS_DYNAMIC_BUFFER=y is recommended with eh_tunnel");
+    bool have_psram = false;
+#if defined(CONFIG_SPIRAM) && CONFIG_SPIRAM
+    have_psram = heap_caps_get_total_size(MALLOC_CAP_SPIRAM) > 0;
 #endif
 
-    if (heap_caps_get_total_size(MALLOC_CAP_SPIRAM) == 0) {
-        ESP_LOGE(TAG, "eh_tunnel v1 requires working PSRAM at runtime");
+    if (have_psram) {
+#if !defined(CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC) || !CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC
+        ESP_LOGE(TAG, "eh_tunnel with PSRAM requires CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y");
         return ESP_ERR_NOT_SUPPORTED;
+#endif
+#if !defined(CONFIG_MBEDTLS_DYNAMIC_BUFFER) || !CONFIG_MBEDTLS_DYNAMIC_BUFFER
+        ESP_LOGW(TAG, "CONFIG_MBEDTLS_DYNAMIC_BUFFER=y is recommended with eh_tunnel");
+#endif
+        *use_internal = false;
+        return ESP_OK;
     }
 
+    /* No PSRAM path: require isolated custom mbedTLS pool + dynamic TLS buffers. */
+#if !defined(CONFIG_MBEDTLS_CUSTOM_MEM_ALLOC) || !CONFIG_MBEDTLS_CUSTOM_MEM_ALLOC
+    ESP_LOGE(TAG, "eh_tunnel without PSRAM requires CONFIG_MBEDTLS_CUSTOM_MEM_ALLOC=y");
+    return ESP_ERR_NOT_SUPPORTED;
+#elif !defined(CONFIG_MBEDTLS_DYNAMIC_BUFFER) || !CONFIG_MBEDTLS_DYNAMIC_BUFFER
+    ESP_LOGE(TAG, "eh_tunnel without PSRAM requires CONFIG_MBEDTLS_DYNAMIC_BUFFER=y");
+    return ESP_ERR_NOT_SUPPORTED;
+#else
+    if (cfg->tls_pool_bytes != 0 && cfg->tls_pool_bytes < EH_TUNNEL_MIN_TLS_POOL_BYTES) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    *use_internal = true;
     return ESP_OK;
+#endif
 #endif
 }
 
@@ -1093,34 +1237,77 @@ esp_err_t eh_tunnel_enable(const eh_tunnel_config_t *user_cfg)
 
     eh_tunnel_config_t cfg = user_cfg ? *user_cfg : EH_TUNNEL_CONFIG_DEFAULT();
 
-    esp_err_t check = validate_prerequisites(&cfg);
+    bool use_internal = false;
+    esp_err_t check = validate_prerequisites(&cfg, &use_internal);
     if (check != ESP_OK) return check;
 
-    const uint32_t caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
-    size_t per_slot = (size_t)cfg.stream_rx_buf_bytes + (size_t)cfg.stream_tx_buf_bytes;
-    size_t slab_bytes = (size_t)cfg.max_streams * per_slot;
+    const uint32_t caps = (use_internal ? MALLOC_CAP_INTERNAL : MALLOC_CAP_SPIRAM) | MALLOC_CAP_8BIT;
+    size_t max_rx_payload = cfg.stream_rx_buf_bytes < EH_TUNNEL_MAX_FRAME_PAYLOAD
+                                ? cfg.stream_rx_buf_bytes
+                                : EH_TUNNEL_MAX_FRAME_PAYLOAD;
+    size_t max_tx_payload = cfg.stream_tx_buf_bytes < EH_TUNNEL_MAX_FRAME_PAYLOAD
+                                ? cfg.stream_tx_buf_bytes
+                                : EH_TUNNEL_MAX_FRAME_PAYLOAD;
+    size_t ws_rx_bytes = max_rx_payload + EH_TUNNEL_HDR_BYTES + EH_TUNNEL_WS_OVERHEAD_BYTES;
+    if (ws_rx_bytes < EH_TUNNEL_WS_RX_MIN_BYTES) ws_rx_bytes = EH_TUNNEL_WS_RX_MIN_BYTES;
+    size_t ws_tx_bytes = max_tx_payload + EH_TUNNEL_HDR_BYTES + EH_TUNNEL_WS_OVERHEAD_BYTES;
+    if (ws_tx_bytes < EH_TUNNEL_WS_TX_MIN_BYTES) ws_tx_bytes = EH_TUNNEL_WS_TX_MIN_BYTES;
+
+    size_t slab_bytes = (size_t)cfg.max_streams * (size_t)cfg.stream_rx_buf_bytes;
 
     s_slots = heap_caps_calloc(cfg.max_streams, sizeof(tunnel_slot_t), caps);
     s_slot_slab = heap_caps_malloc(slab_bytes, caps);
-    s_ws_rx_buf = heap_caps_malloc(EH_TUNNEL_WS_BUF_BYTES, caps);
-    s_ws_msg_buf = heap_caps_malloc(EH_TUNNEL_WS_BUF_BYTES, caps);
-    s_ws_tx_buf = heap_caps_malloc(EH_TUNNEL_WS_BUF_BYTES, caps);
+    s_ws_rx_buf = heap_caps_malloc(ws_rx_bytes, caps);
+    s_ws_tx_buf = heap_caps_malloc(ws_tx_bytes, caps);
 
-    if (!s_slots || !s_slot_slab || !s_ws_rx_buf || !s_ws_msg_buf || !s_ws_tx_buf) {
-        ESP_LOGE(TAG, "eh_tunnel pre-allocation failed (requested %zu bytes in PSRAM)",
-                 slab_bytes + 3 * EH_TUNNEL_WS_BUF_BYTES);
+    if (!s_slots || !s_slot_slab || !s_ws_rx_buf || !s_ws_tx_buf) {
+        ESP_LOGE(TAG, "eh_tunnel pre-allocation failed (requested %zu bytes in %s)",
+                 slab_bytes + ws_rx_bytes + ws_tx_bytes, use_internal ? "SRAM" : "PSRAM");
         free_preallocated();
         return ESP_ERR_NO_MEM;
     }
 
+#ifndef EH_TUNNEL_HOST_SIM
+    size_t pool_bytes = 0;
+    if (use_internal) {
+        pool_bytes = cfg.tls_pool_bytes ? cfg.tls_pool_bytes : EH_TUNNEL_DEFAULT_TLS_POOL_BYTES;
+        if (!s_tls_pool_lock) s_tls_pool_lock = xSemaphoreCreateMutex();
+        s_tls_pool_raw = heap_caps_malloc(pool_bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        if (!s_tls_pool_lock || !s_tls_pool_raw) {
+            ESP_LOGE(TAG, "eh_tunnel failed to reserve %zuB private TLS pool in SRAM", pool_bytes);
+            free_preallocated();
+            return ESP_ERR_NO_MEM;
+        }
+        s_tls_pool_size = pool_bytes;
+        s_tls_alloc_cnt = 0;
+        s_tls_fail_cnt = 0;
+        s_tls_max_single = 0;
+        s_tls_peak_multi_heap = 0;
+        s_tls_handshake_peak_multi_heap = 0;
+        s_stack_min_free_bytes = 0;
+        s_tls_heap = multi_heap_register(s_tls_pool_raw, pool_bytes);
+        if (!s_tls_heap) {
+            free_preallocated();
+            return ESP_ERR_NO_MEM;
+        }
+        if (!s_tls_hook_installed) {
+            mbedtls_platform_set_calloc_free(tunnel_mbedtls_calloc, tunnel_mbedtls_free);
+            s_tls_hook_installed = true;
+        }
+    }
+#endif
+
     for (uint8_t i = 0; i < cfg.max_streams; i++) {
-        uint8_t *base = s_slot_slab + (size_t)i * per_slot;
         s_slots[i].fd = -1;
-        s_slots[i].rx_buf = base;
-        s_slots[i].tx_buf = base + cfg.stream_rx_buf_bytes;
+        s_slots[i].rx_buf = s_slot_slab + (size_t)i * (size_t)cfg.stream_rx_buf_bytes;
     }
 
     s_cfg = cfg;
+    s_ws_rx_buf_bytes = ws_rx_bytes;
+    s_ws_tx_buf_bytes = ws_tx_bytes;
+    s_ws_max_rx_payload = max_rx_payload;
+    s_ws_max_tx_payload = max_tx_payload;
+    s_using_internal_ram = use_internal;
     atomic_store(&s_stop_requested, false);
     atomic_store(&s_session_abort, false);
     atomic_store(&s_wake_gen, 0);
@@ -1140,12 +1327,19 @@ esp_err_t eh_tunnel_enable(const eh_tunnel_config_t *user_cfg)
         free_preallocated();
         return ESP_ERR_NO_MEM;
     }
+    log_mem_stage("after_enable");
 #endif
 
     atomic_store(&s_enabled, true);
-    ESP_LOGI(TAG, "eh_tunnel enabled: port=%u max_streams=%u preallocated=%zuB",
-             (unsigned)s_cfg.local_port, (unsigned)s_cfg.max_streams,
-             slab_bytes + 3 * EH_TUNNEL_WS_BUF_BYTES);
+    ESP_LOGI(TAG, "eh_tunnel enabled (%s): port=%u max_streams=%u buf=%zuB tls_pool=%zuB",
+             use_internal ? "SRAM" : "PSRAM", (unsigned)s_cfg.local_port, (unsigned)s_cfg.max_streams,
+             slab_bytes + ws_rx_bytes + ws_tx_bytes,
+#ifndef EH_TUNNEL_HOST_SIM
+             s_tls_pool_size
+#else
+             (size_t)0
+#endif
+    );
     return ESP_OK;
 }
 
@@ -1167,6 +1361,46 @@ esp_err_t eh_tunnel_disable(void)
 bool eh_tunnel_active(void)
 {
     return atomic_load(&s_tunnel_active);
+}
+
+void eh_tunnel_debug_stats(char *buf, size_t len)
+{
+    if (!buf || len == 0) return;
+#ifndef EH_TUNNEL_HOST_SIM
+    size_t g_free = esp_get_free_internal_heap_size();
+    size_t g_min = esp_get_minimum_free_heap_size();
+    size_t g_largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    size_t pool_cur = 0, pool_min_free = 0, pool_largest = 0;
+    if (s_tls_heap && s_tls_pool_lock) {
+        xSemaphoreTake(s_tls_pool_lock, portMAX_DELAY);
+        if (s_tls_heap) {
+            multi_heap_info_t info;
+            multi_heap_get_info(s_tls_heap, &info);
+            pool_cur = info.total_allocated_bytes;
+            pool_min_free = info.minimum_free_bytes;
+            pool_largest = info.largest_free_block;
+        }
+        xSemaphoreGive(s_tls_pool_lock);
+    }
+    UBaseType_t hwm_words = s_task ? uxTaskGetStackHighWaterMark(s_task) : 0;
+    size_t hwm_bytes = (size_t)hwm_words * sizeof(StackType_t);
+    snprintf(buf, len,
+             "{\"active\":%s,\"mode\":\"%s\",\"buf_bytes\":%zu,\"tls_pool_size\":%zu,"
+             "\"tls_pool_cur\":%zu,\"tls_pool_peak\":%zu,\"tls_pool_hs_peak\":%zu,"
+             "\"tls_pool_min_free\":%zu,\"tls_pool_largest\":%zu,\"tls_max_single\":%zu,"
+             "\"tls_allocs\":%" PRIu32 ",\"tls_fails\":%" PRIu32 ","
+             "\"stack_total\":%u,\"stack_free\":%zu,\"stack_min_free\":%zu,"
+             "\"global_free\":%zu,\"global_min_free\":%zu,\"global_largest\":%zu}",
+             atomic_load(&s_tunnel_active) ? "true" : "false",
+             s_using_internal_ram ? "SRAM" : "PSRAM",
+             (size_t)((size_t)s_cfg.max_streams * (size_t)s_cfg.stream_rx_buf_bytes + s_ws_rx_buf_bytes + s_ws_tx_buf_bytes),
+             s_tls_pool_size, pool_cur, s_tls_peak_multi_heap, s_tls_handshake_peak_multi_heap,
+             pool_min_free, pool_largest, s_tls_max_single, s_tls_alloc_cnt, s_tls_fail_cnt,
+             (unsigned)EH_TUNNEL_TASK_STACK, hwm_bytes, s_stack_min_free_bytes,
+             g_free, g_min, g_largest);
+#else
+    snprintf(buf, len, "{\"active\":%s}", atomic_load(&s_tunnel_active) ? "true" : "false");
+#endif
 }
 
 void eh_tunnel_wake(const char *token, const char *path)
