@@ -107,9 +107,6 @@ const esp_app_desc_t *esp_app_get_description(void);
 esp_err_t esp_ota_get_partition_description(const esp_partition_t *p, esp_app_desc_t *desc);
 typedef void *esp_http_client_handle_t;
 esp_err_t esp_http_client_set_header(esp_http_client_handle_t c, const char *key, const char *value);
-typedef struct { const char *server; } esp_sntp_config_t;
-#define ESP_NETIF_SNTP_DEFAULT_CONFIG(host) ((esp_sntp_config_t){ .server = (host) })
-esp_err_t esp_netif_sntp_init(const esp_sntp_config_t *config);
 #define CONFIG_EH_TASK_STACK 4096
 #define CONFIG_EH_TASK_PRIO 3
 #define CONFIG_IDF_TARGET "host"
