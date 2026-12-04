@@ -14,6 +14,8 @@ const FRAME_DATA = 0x04;
 const FRAME_WINDOW_UPDATE = 0x05;
 const FRAME_END = 0x06;
 const FRAME_RST = 0x07;
+const FRAME_PING = 0x08;
+const FRAME_PONG = 0x09;
 const RST_CONNECT_FAILED = 1;
 const RST_SLOTS_FULL = 2;
 
@@ -114,6 +116,7 @@ esp_err_t eh_hub_host(char *buf, size_t len);
   compileC([resolve("tests/fixtures/tunnel/harness.c"), "-o", exe], {
     extra: [
       "-D_GNU_SOURCE",
+      "-pthread",
       ...Object.entries(merged).map(([k, v]) => `-D${k}=${v}`),
       "-I" + stubDir,
       "-I" + resolve("."),
@@ -454,6 +457,141 @@ test("production eh_tunnel.c proxies GET, 192 KiB flow-controlled POST/stream, c
   } finally {
     proc.kill();
     wsServer.close();
+    localServer.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("eh_tunnel exits dead sessions on keepalive timeout even with active keep-alive slots, and preempts on fresh wake", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "esphub-tunnel-recovery-"));
+  const exe = compileHarness(dir, {
+    EH_TUNNEL_PING_INTERVAL_MS: 200,
+    EH_TUNNEL_PONG_TIMEOUT_MS: 200,
+  });
+
+  // Local keep-alive server that intentionally keeps connections open (like esp_http_server).
+  const localServer = http.createServer((req, res) => {
+    res.writeHead(200, { "Content-Type": "text/plain", "Content-Length": "2", Connection: "keep-alive" });
+    res.end("ok");
+  });
+  await new Promise((r) => localServer.listen(0, "127.0.0.1", r));
+  const localPort = localServer.address().port;
+
+  function makeWsServer() {
+    let wsSocket = null;
+    let wsReadyResolve;
+    const wsReady = new Promise((r) => (wsReadyResolve = r));
+    const inbox = [];
+    const waiters = [];
+    function nextFrame() {
+      if (inbox.length) return Promise.resolve(inbox.shift());
+      return new Promise((r) => waiters.push(r));
+    }
+    const server = http.createServer();
+    server.on("upgrade", (req, socket) => {
+      const key = req.headers["sec-websocket-key"];
+      const accept = createHash("sha1")
+        .update(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+        .digest("base64");
+      socket.write(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+          `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
+      );
+      wsSocket = socket;
+      attachWsDecoder(socket, (opcode, payload) => {
+        const evt = { opcode, frame: opcode === 0x02 ? decodeTunnelFrame(payload) : null, payload };
+        if (waiters.length) waiters.shift()(evt);
+        else inbox.push(evt);
+      });
+      wsReadyResolve();
+    });
+    return {
+      server,
+      wsReady,
+      nextFrame,
+      getSocket: () => wsSocket,
+    };
+  }
+
+  const ws1 = makeWsServer();
+  const ws2 = makeWsServer();
+  let p1 = null;
+  let p2 = null;
+  try {
+    // Case 1: active keep-alive slot + silent peer -> FRAME_PING sent, no PONG -> exits promptly.
+    await new Promise((r) => ws1.server.listen(0, "127.0.0.1", r));
+    p1 = spawnTestBinary(
+      exe,
+      [
+        "session",
+        "127.0.0.1",
+        String(ws1.server.address().port),
+        "/api/device/tunnel/dev-1",
+        "tok_keepalive",
+        String(localPort),
+        "2",
+        "4096",
+        "300",
+      ],
+      { stdio: ["ignore", "pipe", "pipe"] },
+    );
+    let out1 = "";
+    let err1 = "";
+    p1.stdout.on("data", (d) => (out1 += d));
+    p1.stderr.on("data", (d) => (err1 += d));
+
+    await ws1.wsReady;
+    const h1 = await ws1.nextFrame();
+    assert.equal(h1.frame.type, FRAME_HELLO);
+    sendWsFrame(ws1.getSocket(), 0x02, encodeTunnelFrame(FRAME_OPEN, 1, Buffer.from([0, 0])));
+    const ok1 = await ws1.nextFrame();
+    assert.equal(ok1.frame.type, FRAME_OPEN_OK);
+    // Keep slot 1 open and do not reply to FRAME_PING.
+    const ping1 = await ws1.nextFrame();
+    assert.equal(ping1.frame.type, FRAME_PING);
+    const code1 = await new Promise((r) => p1.on("exit", r));
+    assert.equal(code1, 0, `keepalive harness failed: ${err1}`);
+    assert.match(out1, /session_ok=1 runtime_allocs=0 live_after_disable=0/);
+    assert.match(out1, /tunnel keepalive timeout, closing/);
+
+    // Case 2: fresh eh_tunnel_wake() while session is active with an open slot -> preempts cleanly.
+    await new Promise((r) => ws2.server.listen(0, "127.0.0.1", r));
+    p2 = spawnTestBinary(
+      exe,
+      [
+        "session-preempt-wake",
+        "127.0.0.1",
+        String(ws2.server.address().port),
+        "/api/device/tunnel/dev-1",
+        "tok_old",
+        String(localPort),
+        "2",
+        "4096",
+        "300",
+      ],
+      { stdio: ["ignore", "pipe", "pipe"] },
+    );
+    let out2 = "";
+    let err2 = "";
+    p2.stdout.on("data", (d) => (out2 += d));
+    p2.stderr.on("data", (d) => (err2 += d));
+
+    await ws2.wsReady;
+    const h2 = await ws2.nextFrame();
+    assert.equal(h2.frame.type, FRAME_HELLO);
+    sendWsFrame(ws2.getSocket(), 0x02, encodeTunnelFrame(FRAME_OPEN, 1, Buffer.from([0, 0])));
+    const ok2 = await ws2.nextFrame();
+    assert.equal(ok2.frame.type, FRAME_OPEN_OK);
+    const code2 = await new Promise((r) => p2.on("exit", r));
+    assert.equal(code2, 0, `preempt harness failed: ${err2}`);
+    assert.match(out2, /session_ok=1 runtime_allocs=0 live_after_disable=0/);
+    assert.doesNotMatch(out2, /tunnel keepalive timeout/);
+    assert.equal(FRAME_PONG, 0x09);
+  } finally {
+    if (p1) p1.kill();
+    if (p2) p2.kill();
+    ws1.server.close();
+    ws2.server.close();
     localServer.close();
     rmSync(dir, { recursive: true, force: true });
   }
