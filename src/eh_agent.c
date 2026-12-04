@@ -854,24 +854,6 @@ static void agent_task(void *arg)
     }
 }
 
-#if CONFIG_EH_LAUNCHER
-#include "esp_netif_sntp.h"
-static void sntp_task(void *arg)
-{
-    /* Validate TLS certificate dates after a cold boot. */
-    while (!eh_net_has_ip()) {
-        vTaskDelay(pdMS_TO_TICKS(500));
-    }
-    esp_sntp_config_t c = ESP_NETIF_SNTP_DEFAULT_CONFIG("pool.ntp.org");
-    esp_err_t e = esp_netif_sntp_init(&c);
-    if (e != ESP_OK) {
-        ESP_LOGW(TAG, "SNTP start failed: " EH_ERR_FMT, EH_ERR_ARG(e));
-    }
-    vTaskDelete(NULL);
-}
-
-#endif
-
 esp_err_t eh_agent_start(void)
 {
     if (s_started) {
@@ -910,9 +892,6 @@ esp_err_t eh_agent_start(void)
         e = ESP_ERR_NO_MEM;
         goto fail;
     }
-#if CONFIG_EH_LAUNCHER
-    xTaskCreate(sntp_task, "eh_sntp", 3072, NULL, 3, NULL);
-#endif
     return ESP_OK;
 
 fail:

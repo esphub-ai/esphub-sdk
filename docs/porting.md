@@ -93,7 +93,7 @@ EspHub installs apps from the EspHub Bootloader. Disable the firmware's own OTA 
 
 ## Time
 
-The SDK does not start SNTP in apps. If `CONFIG_MBEDTLS_HAVE_TIME_DATE=y`, the Hub's certificate cannot be verified until the firmware sets the system time, and the SDK logs a hint.
+The SDK does not start SNTP. If `CONFIG_MBEDTLS_HAVE_TIME_DATE=y`, the Hub's certificate cannot be verified until the firmware sets the system time, and the SDK logs a hint.
 
 ## Checklist
 

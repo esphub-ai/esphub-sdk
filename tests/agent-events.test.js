@@ -63,7 +63,6 @@ for (const ota of [false, true]) {
         "esp_err.h",
         "esp_partition.h",
         "esp_http_client.h",
-        "esp_netif_sntp.h",
         "esp_event.h",
         "esp_netif.h",
         "esp_wifi.h",

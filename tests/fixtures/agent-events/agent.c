@@ -12,7 +12,7 @@ struct fake_semaphore { bool pending; };
 struct fake_event_group { EventBits_t bits; };
 static jmp_buf done;
 static const char *scenario;
-static esp_err_t nvs_error, net_error, write_error, boot_error, sntp_error;
+static esp_err_t nvs_error, net_error, write_error, boot_error;
 static unsigned name_calls;
 static char diagnostic_logs[4096];
 static cJSON *diagnostic_response;
@@ -435,7 +435,7 @@ void vQueueDelete(QueueHandle_t q) { free(q->items); free(q); }
 BaseType_t xTaskCreate(void (*fn)(void *), const char *name, uint32_t stack, void *arg, UBaseType_t prio, void *handle)
 { if (!strcmp(name, "eh_agent")) { assert(!task_entry); task_entry = fn; } return pdPASS; }
 void vTaskDelay(TickType_t ticks) { clock_us += (int64_t)ticks * portTICK_PERIOD_MS * 1000; }
-void vTaskDelete(void *task) { if (!is("error-diagnostics")) abort(); }
+void vTaskDelete(void *task) { abort(); }
 EventGroupHandle_t xEventGroupCreate(void) { return calloc(1, sizeof(struct fake_event_group)); }
 void vEventGroupDelete(EventGroupHandle_t g) { free(g); }
 EventBits_t xEventGroupGetBits(EventGroupHandle_t g) { return g->bits; }
@@ -563,7 +563,6 @@ uint32_t esp_get_free_heap_size(void) { return 100000; }
 size_t heap_caps_get_free_size(unsigned caps) { return 100000; }
 size_t heap_caps_get_largest_free_block(unsigned caps) { return 100000; }
 esp_err_t esp_http_client_set_header(esp_http_client_handle_t c, const char *key, const char *value) { return ESP_OK; }
-esp_err_t esp_netif_sntp_init(const esp_sntp_config_t *config) { return sntp_error; }
 const char *eh_reset_reason_str(void) { return "host"; }
 const char *eh_ota_state_str(const esp_partition_t *p) { return "valid"; }
 void eh_hex(const uint8_t *in, size_t n, char *out) { memset(out, '0', n * 2); out[n * 2] = 0; }
@@ -632,12 +631,6 @@ static void test_error_diagnostics(void)
         vEventGroupDelete(ota_transport); ota_transport = NULL;
 #endif
         s_started = false; task_entry = NULL;
-#if CONFIG_EH_LAUNCHER
-        sntp_error = error; diagnostic_logs[0] = 0;
-        sntp_task(NULL);
-        snprintf(expected, sizeof(expected), "SNTP start failed: %s", code);
-        assert(!strcmp(diagnostic_logs, expected));
-#endif
     }
 #if CONFIG_EH_LAUNCHER
     assert(name_calls == 0);
