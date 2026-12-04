@@ -15,7 +15,8 @@ jobs:
       - uses: actions/setup-node@v4
         with: {node-version: 24}
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq pkg-config libcjson-dev
-      - run: npm test
+      - name: Run host tests under ASan + UBSan + LSan
+        run: npm test
         working-directory: eh_agent
       - name: Check that the tag matches EH_SDK_VERSION
         if: github.ref_type == 'tag'
@@ -43,6 +44,20 @@ jobs:
         run: |
           . "$IDF_PATH/export.sh" >/dev/null
           python eh_agent/tests/fixtures/agent-qemu/run.py --target esp32s3 --build-dir "$RUNNER_TEMP/agent-qemu"
+      - name: Memory footprint report and watermarks (ESP-IDF 5.4.1)
+        shell: bash
+        run: |
+          . "$IDF_PATH/export.sh" >/dev/null
+          python eh_agent/tests/fixtures/agent-qemu/memory_report.py \
+            --build-dir "$RUNNER_TEMP/agent-qemu" \
+            --label "QEMU probe (ESP-IDF 5.4.1, esp32s3)" \
+            --uart "$RUNNER_TEMP/agent-qemu/uart.log" \
+            --max-static-ram 2048 \
+            --max-flash 14336 \
+            --max-stack-frame 1536 \
+            --max-heap-retained 10240 \
+            --max-heap-peak 16384 \
+            --max-agent-stack-peak 3584
 
   idf6:
     name: Build (ESP-IDF 6.1.1, esp32s3)
@@ -57,3 +72,13 @@ jobs:
           . "$IDF_PATH/export.sh" >/dev/null
           cd eh_agent/tests/fixtures/agent-qemu
           idf.py -B "$RUNNER_TEMP/idf6" -D SDKCONFIG="$RUNNER_TEMP/idf6.sdkconfig" -D IDF_TARGET=esp32s3 -D 'SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.idf6' build
+      - name: Memory footprint report and watermarks (ESP-IDF 6.1.1)
+        shell: bash
+        run: |
+          . "$IDF_PATH/export.sh" >/dev/null
+          python eh_agent/tests/fixtures/agent-qemu/memory_report.py \
+            --build-dir "$RUNNER_TEMP/idf6" \
+            --label "Build (ESP-IDF 6.1.1, esp32s3)" \
+            --max-static-ram 3072 \
+            --max-flash 20480 \
+            --max-stack-frame 1536

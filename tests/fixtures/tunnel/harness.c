@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include <assert.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -142,6 +143,7 @@ typedef struct esp_http_client *esp_http_client_handle_t;
 
 int main(int argc, char **argv)
 {
+    signal(SIGPIPE, SIG_IGN);
     if (argc < 2) {
         fprintf(stderr, "usage: %s <check|oom|no-psram-runtime|session> ...\n", argv[0]);
         return 2;
@@ -163,6 +165,16 @@ int main(int argc, char **argv)
             assert(cJSON_GetObjectItem(t, "max_streams")->valueint == cfg.max_streams);
             assert(cJSON_GetObjectItem(t, "rx_window")->valueint == (int)cfg.stream_rx_buf_bytes);
             cJSON_Delete(hello);
+            /* Reject CRLF / whitespace / query injection in wake parameters. */
+            s_wake_pending = false;
+            eh_tunnel_wake("bad\r\ntok", "/api/device/tunnel/dev-1");
+            assert(!s_wake_pending);
+            eh_tunnel_wake("tok_ok", "/api/device/tunnel/dev-1\r\nX-Injected: 1");
+            assert(!s_wake_pending);
+            eh_tunnel_wake("tok_ok", "/api/device/tunnel/dev-1?extra=1");
+            assert(!s_wake_pending);
+            eh_tunnel_wake("tok_ok", "/api/device/tunnel/dev-1");
+            assert(s_wake_pending);
             assert(eh_tunnel_disable() == ESP_OK);
             assert(g_live_allocs == 0);
         } else {
@@ -191,9 +203,10 @@ int main(int argc, char **argv)
         return 0;
     }
 
-    if (strcmp(argv[1], "session") == 0) {
+    if (strcmp(argv[1], "session") == 0 || strcmp(argv[1], "session-after-net-down") == 0) {
         /* args: ws_host ws_port ws_path token local_port max_streams rx_window idle_sec */
         assert(argc >= 10);
+        bool pre_abort = strcmp(argv[1], "session-after-net-down") == 0;
         const char *ws_host = argv[2];
         uint16_t ws_port = (uint16_t)atoi(argv[3]);
         const char *ws_path = argv[4];
@@ -218,6 +231,11 @@ int main(int argc, char **argv)
         int allocs_before = g_alloc_calls;
         /* Lock allocations: ZERO heap allocations permitted while tunnel handles traffic! */
         g_forbid_alloc = true;
+
+        if (pre_abort) {
+            /* Simulate a prior network loss before a fresh wake arrives. */
+            eh_tunnel_on_network_down();
+        }
 
         char host_hdr[128];
         snprintf(host_hdr, sizeof(host_hdr), "%s:%u", ws_host, (unsigned)ws_port);

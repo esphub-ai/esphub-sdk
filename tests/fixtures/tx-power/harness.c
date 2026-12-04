@@ -282,6 +282,11 @@ int main(int argc, char **argv)
         nvs_fail = true;
         assert(run("20") == 1 && driver_q == 44 && !timer.armed);
         expect_output("failed to save transmit power");
+    } else if (!strcmp(s, "negative-driver")) {
+        boot();
+        driver_q = -3;
+        assert(run(NULL) == 0);
+        expect_output("transmit power -0.75 dBm");
     } else {
         assert(false);
     }

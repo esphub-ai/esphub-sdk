@@ -37,7 +37,7 @@ static esp_timer_handle_t s_timer;
 static int s_saved;           /* 0: the default */
 static int s_trial = -1;      /* -1: none, 0: the default, else 0.25 dBm */
 static int s_rolled_back = -1; /* last trial that was not kept, as s_trial */
-static volatile bool s_dropped; /* Wi-Fi disconnected during the trial */
+static atomic_bool s_dropped;   /* Wi-Fi disconnected during the trial */
 static atomic_bool s_due;       /* the trial timer fired; the agent task decides */
 
 static bool valid(int q) { return q >= 8 && q <= 84; }
@@ -55,7 +55,9 @@ static void apply_locked(void)
 static const char *dbm(int q, char buf[12])
 {
     static const char *const quarter[] = {"", ".25", ".5", ".75"};
-    snprintf(buf, 12, "%d%s", q / 4, quarter[q % 4]);
+    bool neg = q < 0;
+    unsigned mag = neg ? (unsigned)(-(q + 1)) + 1u : (unsigned)q;
+    snprintf(buf, 12, "%s%u%s", neg ? "-" : "", mag / 4u, quarter[mag % 4u]);
     return buf;
 }
 
@@ -76,7 +78,7 @@ void eh_tx_power_service(void)
         return;
     }
     int q = s_trial;
-    bool keep = eh_connected() && !s_dropped;
+    bool keep = eh_connected() && !atomic_load(&s_dropped);
     if (keep) {
         keep = (q ? eh_nvs_set_u8(KEY_SAVED, (uint8_t)q) : eh_nvs_erase(KEY_SAVED)) == ESP_OK;
         if (keep) s_saved = q;
@@ -124,7 +126,7 @@ void eh_wifi_apply_tx_power(void)
     unlock();
 }
 
-void eh_tx_power_on_disconnected(void) { s_dropped = true; }
+void eh_tx_power_on_disconnected(void) { atomic_store(&s_dropped, true); }
 
 /* q: 0.25 dBm steps, or 0 for the default. */
 static esp_err_t set(int q, bool *trial)
@@ -138,7 +140,7 @@ static esp_err_t set(int q, bool *trial)
             esp_timer_stop(s_timer);
             atomic_store(&s_due, false);
             s_trial = q;
-            s_dropped = false;
+            atomic_store(&s_dropped, false);
             e = esp_timer_start_once(s_timer, TRIAL_US);
             if (e != ESP_OK) {
                 eh_nvs_erase(KEY_TRIAL);

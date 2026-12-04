@@ -17,7 +17,8 @@
 #include <string.h>
 
 static esp_mqtt_client_handle_t mqtt;
-static cJSON *active_identity, *active_certificate;
+/* Owned PEM copies whose lifetime matches the active esp-mqtt client. */
+static char *active_key, *active_cert;
 static unsigned events;
 static char topic[64], uplink[64], boot[33];
 static uint32_t next_mid;
@@ -257,10 +258,10 @@ void eh_iot_stop(void)
     incoming = NULL;
     cJSON *frame;
     while ((frame = eh_iot_control())) cJSON_Delete(frame);
-    cJSON_Delete(active_identity);
-    active_identity = NULL;
-    cJSON_Delete(active_certificate);
-    active_certificate = NULL;
+    free(active_key);
+    active_key = NULL;
+    free(active_cert);
+    active_cert = NULL;
     eh_iot_events();
 }
 bool eh_iot_publish(cJSON *frame, bool confirm)
@@ -268,19 +269,28 @@ bool eh_iot_publish(cJSON *frame, bool confirm)
     if (!mqtt || !acks || !frame)
         return false;
     uint32_t mid = ++next_mid;
+    /* Replace envelope metadata in place so retrying a cached frame never duplicates keys. */
+    cJSON_DeleteItemFromObjectCaseSensitive(frame, "boot_id");
+    cJSON_DeleteItemFromObjectCaseSensitive(frame, "mid");
+    cJSON_DeleteItemFromObjectCaseSensitive(frame, "confirm");
     if (!cJSON_AddStringToObject(frame, "boot_id", boot))
         return false;
     if (!cJSON_AddNumberToObject(frame, "mid", mid) || (confirm && !cJSON_AddTrueToObject(frame, "confirm")))
         return false;
-    cJSON *envelope = cJSON_CreateObject();
-    if (!envelope || !cJSON_AddItemReferenceToObject(envelope, "frame", frame)) {
-        cJSON_Delete(envelope);
+    char *inner = cJSON_PrintUnformatted(frame);
+    if (!inner)
+        return false;
+    size_t inner_len = strlen(inner);
+    char *payload = malloc(inner_len + 12); /* {"frame":...}\0 */
+    if (!payload) {
+        free(inner);
         return false;
     }
-    char *payload = cJSON_PrintUnformatted(envelope);
-    cJSON_Delete(envelope);
-    if (!payload)
-        return false;
+    memcpy(payload, "{\"frame\":", 9);
+    memcpy(payload + 9, inner, inner_len);
+    payload[9 + inner_len] = '}';
+    payload[10 + inner_len] = '\0';
+    free(inner);
     const char *kind = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(frame, "t"));
     int qos = kind && !strcmp(kind, "message") ? 0 : 1;
     bool done = false;
@@ -336,7 +346,7 @@ bool eh_iot_start(const char *boot_id, const char *hub, const char *token)
         controls = xQueueCreate(4, sizeof(cJSON *));
     if (!messages)
         messages = xQueueCreate(4, sizeof(cJSON *));
-    if (!acks || !controls)
+    if (!acks || !controls || !messages)
         goto done;
     xQueueReset(acks);
     strlcpy(boot, boot_id, sizeof(boot));
@@ -378,6 +388,13 @@ bool eh_iot_start(const char *boot_id, const char *hub, const char *token)
         eh_nvs_erase("mqtt_grant");
         goto done;
     }
+    char *key_copy = strdup(key);
+    char *cert_copy = strdup(cert);
+    if (!key_copy || !cert_copy) {
+        free(key_copy);
+        free(cert_copy);
+        goto done;
+    }
     char client_id[48];
     snprintf(client_id, sizeof(client_id), "esphub-%s", device);
     snprintf(topic, sizeof(topic), "devices/%s/wake", device);
@@ -388,8 +405,8 @@ bool eh_iot_start(const char *boot_id, const char *hub, const char *token)
         .broker.address.transport = MQTT_TRANSPORT_OVER_SSL,
         .broker.verification.crt_bundle_attach = esp_crt_bundle_attach,
         .credentials.client_id = client_id,
-        .credentials.authentication.certificate = cert,
-        .credentials.authentication.key = key,
+        .credentials.authentication.certificate = cert_copy,
+        .credentials.authentication.key = key_copy,
         .session.keepalive = 300,
         .network.disable_auto_reconnect = true,
     };
@@ -397,12 +414,13 @@ bool eh_iot_start(const char *boot_id, const char *hub, const char *token)
     if (mqtt && esp_mqtt_client_register_event(mqtt, ESP_EVENT_ANY_ID, mqtt_event, NULL) == ESP_OK &&
         esp_mqtt_client_start(mqtt) == ESP_OK)
         started = true;
-    if (!started)
+    if (!started) {
         eh_iot_stop();
-    else {
-        active_identity = id;
-        active_certificate = reply;
-        id = reply = NULL;
+        free(key_copy);
+        free(cert_copy);
+    } else {
+        active_key = key_copy;
+        active_cert = cert_copy;
     }
 done:
     cJSON_Delete(req);

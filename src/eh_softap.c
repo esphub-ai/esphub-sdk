@@ -73,7 +73,8 @@ static bool from_hotspot(httpd_req_t *req)
     if (getsockname(httpd_req_to_sockfd(req), (struct sockaddr *)&local, &len) != 0) return false;
     if (local.ss_family == AF_INET) ip = ((struct sockaddr_in *)&local)->sin_addr.s_addr;
 #if CONFIG_LWIP_IPV6
-    else if (local.ss_family == AF_INET6) memcpy(&ip, &((struct sockaddr_in6 *)&local)->sin6_addr.s6_addr[12], 4);
+    else if (local.ss_family == AF_INET6 && IN6_IS_ADDR_V4MAPPED(&((struct sockaddr_in6 *)&local)->sin6_addr))
+        memcpy(&ip, &((struct sockaddr_in6 *)&local)->sin6_addr.s6_addr[12], 4);
 #endif
     return ip && ip == s_ip;
 }

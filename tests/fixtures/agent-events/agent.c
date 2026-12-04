@@ -397,6 +397,7 @@ static void on_wait(TickType_t ticks)
 
 BaseType_t xPortInIsrContext(void) { return in_isr; }
 SemaphoreHandle_t xSemaphoreCreateBinary(void) { return calloc(1, sizeof(struct fake_semaphore)); }
+void vSemaphoreDelete(SemaphoreHandle_t s) { free(s); }
 BaseType_t xSemaphoreGive(SemaphoreHandle_t s) { s->pending = true; return pdTRUE; }
 BaseType_t xSemaphoreGiveFromISR(SemaphoreHandle_t s, BaseType_t *higher)
 { ++isr_gives; *higher = pdFALSE; return xSemaphoreGive(s); }
@@ -436,6 +437,7 @@ BaseType_t xTaskCreate(void (*fn)(void *), const char *name, uint32_t stack, voi
 void vTaskDelay(TickType_t ticks) { clock_us += (int64_t)ticks * portTICK_PERIOD_MS * 1000; }
 void vTaskDelete(void *task) { if (!is("error-diagnostics")) abort(); }
 EventGroupHandle_t xEventGroupCreate(void) { return calloc(1, sizeof(struct fake_event_group)); }
+void vEventGroupDelete(EventGroupHandle_t g) { free(g); }
 EventBits_t xEventGroupGetBits(EventGroupHandle_t g) { return g->bits; }
 EventBits_t xEventGroupSetBits(EventGroupHandle_t g, EventBits_t bits) { return g->bits |= bits; }
 EventBits_t xEventGroupClearBits(EventGroupHandle_t g, EventBits_t bits)
@@ -610,14 +612,26 @@ static void test_error_diagnostics(void)
 
         s_started = false; nvs_error = error; diagnostic_logs[0] = 0;
         assert(eh_agent_start() == error);
+        assert(!s_started && !s_wake);
+#if CONFIG_EH_LAUNCHER
+        assert(!ota_transport);
+#endif
         snprintf(expected, sizeof(expected), "nvs init: %s", code);
         assert(strstr(diagnostic_logs, expected));
-        s_started = false; task_entry = NULL;
+        task_entry = NULL;
         nvs_error = ESP_OK; net_error = error; diagnostic_logs[0] = 0;
         assert(eh_agent_start() == ESP_OK);
         snprintf(expected, sizeof(expected), "network start: %s", code);
         assert(strstr(diagnostic_logs, expected));
         net_error = ESP_OK;
+        /* Tear down synthetic start between iterations so LSan verifies zero leaks. */
+        vQueueDelete(s_txq); s_txq = NULL;
+        vQueueDelete(s_message_rx); s_message_rx = NULL;
+        vSemaphoreDelete(s_wake); s_wake = NULL;
+#if CONFIG_EH_LAUNCHER
+        vEventGroupDelete(ota_transport); ota_transport = NULL;
+#endif
+        s_started = false; task_entry = NULL;
 #if CONFIG_EH_LAUNCHER
         sntp_error = error; diagnostic_logs[0] = 0;
         sntp_task(NULL);

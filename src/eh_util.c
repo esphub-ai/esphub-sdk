@@ -3,6 +3,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include "esp_system.h"
+#include "esp_log.h"
 #include "esp_mac.h"
 #include "soc/soc_caps.h"
 #include "esp_ota_ops.h"
@@ -174,6 +175,7 @@ void *eh_malloc_large(size_t size)
     if (p) {
         return p;
     }
+    ESP_LOGW(EH_TAG, "PSRAM alloc (%zu bytes) failed; falling back to internal RAM", size);
 #endif
     return malloc(size);
 }

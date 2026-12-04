@@ -170,6 +170,15 @@ BaseType_t xTaskCreate(TaskFunction_t fn, const char *name, uint32_t stack, void
 }
 void vTaskDelay(uint32_t ticks) {}
 void vTaskDelete(void *task) {}
+void eh_hex(const uint8_t *in, size_t n, char *out)
+{
+    static const char hex[] = "0123456789abcdef";
+    for (size_t i = 0; i < n; i++) {
+        out[2 * i] = hex[in[i] >> 4];
+        out[2 * i + 1] = hex[in[i] & 0xf];
+    }
+    out[2 * n] = '\0';
+}
 
 static void sha256_hex(const uint8_t *data, size_t len, char out[65])
 {
@@ -178,7 +187,7 @@ static void sha256_hex(const uint8_t *data, size_t len, char out[65])
     assert(psa_hash_setup(&op, PSA_ALG_SHA_256) == PSA_SUCCESS);
     assert(psa_hash_update(&op, data, len) == PSA_SUCCESS);
     assert(psa_hash_finish(&op, d, sizeof(d), &n) == PSA_SUCCESS);
-    hex_encode(d, 32, out);
+    eh_hex(d, 32, out);
 }
 
 int main(int argc, char **argv)
@@ -198,7 +207,7 @@ int main(int argc, char **argv)
     cJSON *args = cJSON_CreateObject();
     cJSON_AddStringToObject(args, "kind", "partition");
     cJSON_AddStringToObject(args, "url", "https://api.esphub.ai/projects/p/boards/b/releases/1/partitions/ui_apps");
-    cJSON_AddStringToObject(args, "transfer_id", tid);
+    cJSON_AddStringToObject(args, "command_id", tid);
 
     if (!strcmp(sc, "valid-partition")) {
         cJSON_AddStringToObject(args, "label", "ui_apps");

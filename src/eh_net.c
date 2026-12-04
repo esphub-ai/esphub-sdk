@@ -177,6 +177,7 @@ int eh_net_describe(char *buf, size_t len)
 #else
     wifi_ap_record_t ap;
     if (s_sta_ip && esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+        ap.ssid[sizeof(ap.ssid) - 1] = 0;
         return snprintf(buf, len, "wifi ssid=%s rssi=%d ch=%d ip=%s", (char *)ap.ssid, ap.rssi, ap.primary, ip);
     }
     if (ip[0]) return snprintf(buf, len, "network up ip=%s", ip);

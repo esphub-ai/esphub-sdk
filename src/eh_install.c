@@ -1,6 +1,7 @@
 /* Streaming HTTPS OTA. SPDX-License-Identifier: MIT */
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdatomic.h>
 #include <string.h>
 #include <strings.h>
 #include <inttypes.h>
@@ -35,7 +36,7 @@ typedef struct {
     char url[URL_LIMIT + 1];
     char id[37];
 } inst_t;
-static volatile bool s_running;
+static atomic_bool s_running;
 
 static const esp_partition_t *app_partition(void)
 {
@@ -50,16 +51,6 @@ static bool valid_sha256(const char *s)
         if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
     }
     return true;
-}
-
-static void hex_encode(const uint8_t *in, size_t n, char *out)
-{
-    static const char hex[] = "0123456789abcdef";
-    for (size_t i = 0; i < n; i++) {
-        out[2 * i] = hex[in[i] >> 4];
-        out[2 * i + 1] = hex[in[i] & 0x0f];
-    }
-    out[2 * n] = '\0';
 }
 
 static bool https_url(const char *url)
@@ -79,7 +70,6 @@ static esp_err_t parse_args(const cJSON *a, inst_t **out, char *err, size_t n)
         const char *cur = eh_current_command_id();
         if (cur && strlen(cur) == 36) id = cur;
     }
-    if (!id || strlen(id) != 36) id = cJSON_GetStringValue(cJSON_GetObjectItem(a, "transfer_id"));
     if (!kind || (strcmp(kind, "bootloader") && strcmp(kind, "app") && strcmp(kind, "partition"))) {
         snprintf(err, n, "Expected bootloader, app, or partition");
         return ESP_ERR_INVALID_ARG;
@@ -305,7 +295,7 @@ static bool run_partition_install(inst_t *in)
         fail = "SHA-256 verification failed"; goto out;
     }
     char actual_sha[65];
-    hex_encode(digest, sizeof(digest), actual_sha);
+    eh_hex(digest, sizeof(digest), actual_sha);
     if (in->has_sha256 && strcmp(actual_sha, in->sha256) != 0) {
         fail = "SHA-256 verification failed"; goto out;
     }
@@ -360,7 +350,7 @@ static bool run_install(inst_t *in)
     uint32_t written = 0;
     const char *fail = NULL;
     if (!c || !buf || !header) { fail = "Out of memory"; goto out; }
-    if (!target || target->address == esp_ota_get_running_partition()->address) { fail = "Incompatible partition layout"; goto out; }
+    if (!target || target->address == run->address) { fail = "Incompatible partition layout"; goto out; }
     uint32_t limit = target->size;
     eh_set_install_state("downloading");
     fail = open_download(c, private_artifact, &safe_redirect, &length);
@@ -424,15 +414,15 @@ static void install_task(void *arg)
     bool rebooting = run_install(in);
     eh_resume_mqtt();
     free(in);
-    if (!rebooting) s_running = false;
+    if (!rebooting) atomic_store(&s_running, false);
     vTaskDelete(NULL);
 }
 
 static bool start_task(inst_t *in)
 {
-    s_running = true;
+    atomic_store(&s_running, true);
     if (xTaskCreate(install_task, "eh_install", 8192, in, 2, NULL) != pdPASS) {
-        s_running = false;
+        atomic_store(&s_running, false);
         return false;
     }
     return true;
@@ -440,7 +430,7 @@ static bool start_task(inst_t *in)
 
 esp_err_t eh_install_op(const cJSON *args, cJSON *data, char *err, size_t errlen)
 {
-    if (s_running) {
+    if (atomic_load(&s_running)) {
         snprintf(err, errlen, "install already in progress");
         return ESP_ERR_INVALID_STATE;
     }
@@ -491,7 +481,6 @@ void eh_install_reconcile_boot(void)
     } else if (cJSON_IsObject(marker) && !cJSON_GetObjectItem(marker, "t")) {
         const char *kind = cJSON_GetStringValue(cJSON_GetObjectItem(marker, "kind"));
         const char *id = cJSON_GetStringValue(cJSON_GetObjectItem(marker, "command_id"));
-        if (!id) id = cJSON_GetStringValue(cJSON_GetObjectItem(marker, "transfer_id"));
         const char *label = cJSON_GetStringValue(cJSON_GetObjectItem(marker, "label"));
         cJSON *data = cJSON_CreateObject();
         if (kind && id && cJSON_AddStringToObject(data, "kind", kind) &&

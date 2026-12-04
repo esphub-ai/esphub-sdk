@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import http from "node:http";
-import { execFileSync, spawn } from "node:child_process";
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
+import { compileC, runTestBinary, spawnTestBinary } from "./cc.js";
 
 const FRAME_HELLO = 0x01;
 const FRAME_OPEN = 0x02;
@@ -100,12 +100,6 @@ esp_err_t eh_hub_host(char *buf, size_t len);
 `,
   );
 
-  const cjson = execFileSync("pkg-config", ["--cflags", "--libs", "libcjson"], {
-    encoding: "utf8",
-  })
-    .trim()
-    .split(/\s+/);
-
   const merged = {
     CONFIG_LWIP_NETIF_LOOPBACK: 1,
     CONFIG_SPIRAM: 1,
@@ -117,25 +111,15 @@ esp_err_t eh_hub_host(char *buf, size_t len);
   };
 
   const exe = join(dir, "tunnel-harness-" + Math.random().toString(36).slice(2, 8));
-  execFileSync(
-    "cc",
-    [
-      "-std=c11",
+  compileC([resolve("tests/fixtures/tunnel/harness.c"), "-o", exe], {
+    extra: [
       "-D_GNU_SOURCE",
-      "-Wall",
-      "-Werror",
-      "-g",
       ...Object.entries(merged).map(([k, v]) => `-D${k}=${v}`),
       "-I" + stubDir,
       "-I" + resolve("."),
       "-I" + resolve("include"),
-      resolve("tests/fixtures/tunnel/harness.c"),
-      ...cjson,
-      "-o",
-      exe,
     ],
-    { stdio: "pipe" },
-  );
+  });
   return exe;
 }
 
@@ -144,34 +128,34 @@ test("eh_tunnel_enable enforces PSRAM, Kconfig, socket count, and clean OOM roll
   try {
     await t.test("succeeds with valid PSRAM/Kconfig and frees all preallocated buffers cleanly", () => {
       const exe = compileHarness(dir);
-      const out = execFileSync(exe, ["check", "3"], { encoding: "utf8" });
+      const out = runTestBinary(exe, ["check", "3"], { encoding: "utf8" });
       assert.match(out, /rc=ESP_OK/);
     });
 
     await t.test("rejects missing CONFIG_LWIP_NETIF_LOOPBACK", () => {
       const exe = compileHarness(dir, { CONFIG_LWIP_NETIF_LOOPBACK: 0 });
-      assert.throws(() => execFileSync(exe, ["check", "3"], { encoding: "utf8" }), (err) =>
+      assert.throws(() => runTestBinary(exe, ["check", "3"], { encoding: "utf8" }), (err) =>
         String(err.stdout).includes("rc=ESP_ERR_NOT_SUPPORTED"),
       );
     });
 
     await t.test("rejects non-PSRAM build (CONFIG_SPIRAM=0)", () => {
       const exe = compileHarness(dir, { CONFIG_SPIRAM: 0 });
-      assert.throws(() => execFileSync(exe, ["check", "3"], { encoding: "utf8" }), (err) =>
+      assert.throws(() => runTestBinary(exe, ["check", "3"], { encoding: "utf8" }), (err) =>
         String(err.stdout).includes("rc=ESP_ERR_NOT_SUPPORTED"),
       );
     });
 
     await t.test("rejects missing CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC", () => {
       const exe = compileHarness(dir, { CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC: 0 });
-      assert.throws(() => execFileSync(exe, ["check", "3"], { encoding: "utf8" }), (err) =>
+      assert.throws(() => runTestBinary(exe, ["check", "3"], { encoding: "utf8" }), (err) =>
         String(err.stdout).includes("rc=ESP_ERR_NOT_SUPPORTED"),
       );
     });
 
     await t.test("rejects CONFIG_MBEDTLS_SSL_IN_CONTENT_LEN < 16384", () => {
       const exe = compileHarness(dir, { CONFIG_MBEDTLS_SSL_IN_CONTENT_LEN: 8192 });
-      assert.throws(() => execFileSync(exe, ["check", "3"], { encoding: "utf8" }), (err) =>
+      assert.throws(() => runTestBinary(exe, ["check", "3"], { encoding: "utf8" }), (err) =>
         String(err.stdout).includes("rc=ESP_ERR_NOT_SUPPORTED"),
       );
     });
@@ -179,24 +163,24 @@ test("eh_tunnel_enable enforces PSRAM, Kconfig, socket count, and clean OOM roll
     await t.test("enforces CONFIG_LWIP_MAX_SOCKETS >= 6 + 2 * max_streams", () => {
       const exe = compileHarness(dir, { CONFIG_LWIP_MAX_SOCKETS: 10 });
       // max_streams=2 requires 10 -> OK
-      const ok = execFileSync(exe, ["check", "2"], { encoding: "utf8" });
+      const ok = runTestBinary(exe, ["check", "2"], { encoding: "utf8" });
       assert.match(ok, /rc=ESP_OK/);
       // max_streams=3 requires 12 -> rejected
-      assert.throws(() => execFileSync(exe, ["check", "3"], { encoding: "utf8" }), (err) =>
+      assert.throws(() => runTestBinary(exe, ["check", "3"], { encoding: "utf8" }), (err) =>
         String(err.stdout).includes("rc=ESP_ERR_NOT_SUPPORTED"),
       );
     });
 
     await t.test("rejects runtime board without working PSRAM", () => {
       const exe = compileHarness(dir);
-      const out = execFileSync(exe, ["no-psram-runtime"], { encoding: "utf8" });
+      const out = runTestBinary(exe, ["no-psram-runtime"], { encoding: "utf8" });
       assert.match(out, /runtime_psram_rejected=1/);
     });
 
     await t.test("rolls back partial pre-allocations cleanly on OOM with zero leaks", () => {
       const exe = compileHarness(dir);
       for (const failAt of [1, 2, 3, 4, 5]) {
-        const out = execFileSync(exe, ["oom", String(failAt)], { encoding: "utf8" });
+        const out = runTestBinary(exe, ["oom", String(failAt)], { encoding: "utf8" });
         assert.match(out, /oom_clean=1/);
       }
     });
@@ -241,6 +225,10 @@ test("production eh_tunnel.c proxies GET, 192 KiB flow-controlled POST/stream, c
       res.end("slow-ok");
       return;
     }
+    if (req.url === "/drop") {
+      req.socket.destroy();
+      return;
+    }
     res.writeHead(404);
     res.end("not found");
   });
@@ -283,10 +271,11 @@ test("production eh_tunnel.c proxies GET, 192 KiB flow-controlled POST/stream, c
   const wsPort = wsServer.address().port;
 
   // Spawn real C eh_tunnel.c with max_streams=2, rx_window=4096, idle_timeout=5s
-  const proc = spawn(
+  // Start with session-after-net-down to verify prior network loss never wedges new wakes.
+  const proc = spawnTestBinary(
     exe,
     [
-      "session",
+      "session-after-net-down",
       "127.0.0.1",
       String(wsPort),
       "/api/device/tunnel/dev-1",
@@ -436,12 +425,24 @@ test("production eh_tunnel.c proxies GET, 192 KiB flow-controlled POST/stream, c
     sendWsFrame(wsSocket, 0x02, encodeTunnelFrame(FRAME_RST, 10, Buffer.from([0])));
     sendWsFrame(wsSocket, 0x02, encodeTunnelFrame(FRAME_RST, 11, Buffer.from([0])));
 
-    // F. Refused local port returns RST_CONNECT_FAILED
-    const closedPort = Buffer.alloc(2);
-    closedPort.writeUInt16BE(1, 0); // port 1 closed on loopback
-    sendWsFrame(wsSocket, 0x02, encodeTunnelFrame(FRAME_OPEN, 13, closedPort));
+    // F. Single local stream reset must NOT tear down the tunnel WebSocket session
+    const dropReq = Buffer.concat([
+      Buffer.from("POST /drop HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 4096\r\n\r\n"),
+      Buffer.alloc(2048, 0x41),
+    ]);
+    const dropRes = await runStream(14, dropReq);
+    assert.ok(dropRes.rst !== undefined || dropRes.raw.length === 0);
+    const afterDrop = await runStream(
+      15,
+      Buffer.from("GET /hello HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"),
+    );
+    assert.match(afterDrop.raw.toString("utf8"), /200 OK[\s\S]*hello from esp32/);
+
+    // F2. Refused configured local port returns RST_CONNECT_FAILED (remote port field is ignored)
+    await new Promise((r) => localServer.close(r));
+    sendWsFrame(wsSocket, 0x02, encodeTunnelFrame(FRAME_OPEN, 16, zeroPort));
     const failEvt = await nextFrame();
-    assert.equal(failEvt.frame.sid, 13);
+    assert.equal(failEvt.frame.sid, 16);
     assert.equal(failEvt.frame.type, FRAME_RST);
     assert.equal(failEvt.frame.payload.readUInt8(0), RST_CONNECT_FAILED);
 

@@ -1,40 +1,25 @@
 import test from "node:test";
-import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { compileC, runTestBinary } from "./cc.js";
 
 // Compile the production manager, not a reimplementation. The fixture replaces
 // only ESP-IDF/FreeRTOS, NVS and zeroization; each scenario gets fresh C statics.
 test("native Wi-Fi scan hints and safe fallback", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "esphub-wifi-"));
   try {
-    const cjson = execFileSync(
-      "pkg-config",
-      ["--cflags", "--libs", "libcjson"],
-      { encoding: "utf8" },
-    )
-      .trim()
-      .split(/\s+/);
     const exe = join(dir, "wifi-test");
-    execFileSync("cc", [
-      "-std=c11",
-      "-D_POSIX_C_SOURCE=200809L",
-      "-Wall",
-      "-Wextra",
-      "-Werror",
-      "-Wno-unused-parameter",
-      "-Itests/fixtures/wifi",
-      "-Iinclude",
-      "-Isrc",
-      "-include",
-      "tests/fixtures/wifi/compat.h",
-      "src/eh_wifi.c",
-      "tests/fixtures/wifi/radio.c",
-      ...cjson,
-      "-o",
-      exe,
-    ]);
+    compileC(["src/eh_wifi.c", "tests/fixtures/wifi/radio.c", "-o", exe], {
+      extra: [
+        "-D_POSIX_C_SOURCE=200809L",
+        "-Itests/fixtures/wifi",
+        "-Iinclude",
+        "-Isrc",
+        "-include",
+        "tests/fixtures/wifi/compat.h",
+      ],
+    });
     for (const [scenario, description] of [
       ["handoff", "release the radio to an app and resume the saved station"],
       ["list", "list, add and remove saved networks without the radio"],
@@ -82,7 +67,7 @@ test("native Wi-Fi scan hints and safe fallback", async (t) => {
       ],
       ["queued", "a queued manual join preempts the hinted retry"],
     ]) {
-      await t.test(description, () => execFileSync(exe, [scenario]));
+      await t.test(description, () => runTestBinary(exe, [scenario]));
     }
   } finally {
     rmSync(dir, { recursive: true, force: true });

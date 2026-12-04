@@ -51,6 +51,7 @@ typedef int portMUX_TYPE;
 #define BIT1 2u
 BaseType_t xPortInIsrContext(void);
 SemaphoreHandle_t xSemaphoreCreateBinary(void);
+void vSemaphoreDelete(SemaphoreHandle_t s);
 BaseType_t xSemaphoreTake(SemaphoreHandle_t s, TickType_t ticks);
 BaseType_t xSemaphoreGive(SemaphoreHandle_t s);
 BaseType_t xSemaphoreGiveFromISR(SemaphoreHandle_t s, BaseType_t *higher);
@@ -63,6 +64,7 @@ BaseType_t xTaskCreate(void (*fn)(void *), const char *name, uint32_t stack,
 void vTaskDelay(TickType_t ticks);
 void vTaskDelete(void *task);
 EventGroupHandle_t xEventGroupCreate(void);
+void vEventGroupDelete(EventGroupHandle_t group);
 EventBits_t xEventGroupGetBits(EventGroupHandle_t group);
 EventBits_t xEventGroupSetBits(EventGroupHandle_t group, EventBits_t bits);
 EventBits_t xEventGroupClearBits(EventGroupHandle_t group, EventBits_t bits);

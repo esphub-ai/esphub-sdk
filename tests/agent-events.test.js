@@ -1,8 +1,8 @@
 import test from "node:test";
-import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { compileC, runTestBinary } from "./cc.js";
 
 const scenarios = [
   "error-diagnostics",
@@ -74,20 +74,8 @@ for (const ota of [false, true]) {
         mkdirSync(resolve(path, ".."), { recursive: true });
         writeFileSync(path, '#pragma once\n#include "fake-idf.h"\n');
       }
-      const cjson = execFileSync(
-        "pkg-config",
-        ["--cflags", "--libs", "libcjson"],
-        {
-          encoding: "utf8",
-        },
-      )
-        .trim()
-        .split(/\s+/);
       const flags = [
-        "-std=c11",
         "-D_GNU_SOURCE",
-        "-Werror",
-        "-g",
         `-DCONFIG_EH_LAUNCHER=${Number(ota)}`,
         "-I" + dir,
         "-I" + fixture,
@@ -95,13 +83,7 @@ for (const ota of [false, true]) {
         "-Iinclude",
       ];
       const exe = join(dir, "agent-test");
-      execFileSync(
-        "cc",
-        [...flags, join(fixture, "agent.c"), ...cjson, "-o", exe],
-        {
-          stdio: "pipe",
-        },
-      );
+      compileC([join(fixture, "agent.c"), "-o", exe], { extra: flags });
       const cases = ota
         ? [
             ...scenarios,
@@ -115,7 +97,7 @@ for (const ota of [false, true]) {
         await t.test(name, () => {
           // One fresh process per scenario resets production statics naturally.
           // Virtual time and setjmp stop the infinite task, never wall-clock sleeps.
-          execFileSync(exe, [name], { timeout: 5000, stdio: "pipe" });
+          runTestBinary(exe, [name]);
         });
       }
       if (!ota) {
@@ -123,35 +105,20 @@ for (const ota of [false, true]) {
           "largest reboot saturates finite ticks without rebooting early",
           () => {
             const fine = join(dir, "agent-1ms-test");
-            execFileSync(
-              "cc",
-              [
+            compileC([join(fixture, "agent.c"), "-o", fine], {
+              extra: [
                 ...flags,
                 "-DconfigTICK_RATE_HZ=1000",
                 "-DportTICK_PERIOD_MS=1",
-                join(fixture, "agent.c"),
-                ...cjson,
-                "-o",
-                fine,
               ],
-              { stdio: "pipe" },
-            );
-            execFileSync(fine, ["largest-reboot"], {
-              timeout: 5000,
-              stdio: "pipe",
             });
+            runTestBinary(fine, ["largest-reboot"]);
           },
         );
         await t.test("actual network loss callbacks notify the agent", () => {
           const net = join(dir, "network-test");
-          execFileSync(
-            "cc",
-            [...flags, join(fixture, "net.c"), ...cjson, "-o", net],
-            {
-              stdio: "pipe",
-            },
-          );
-          execFileSync(net, { timeout: 5000, stdio: "pipe" });
+          compileC([join(fixture, "net.c"), "-o", net], { extra: flags });
+          runTestBinary(net);
         });
       }
     } finally {
