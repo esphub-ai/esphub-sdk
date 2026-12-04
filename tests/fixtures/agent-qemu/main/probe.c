@@ -8,10 +8,12 @@
 #include "freertos/task.h"
 #include "freertos/queue.h"
 #include "esp_timer.h"
+#include "esp_heap_caps.h"
 #include "eh_priv.h"
 #include "eh_iot.h"
 
 static QueueHandle_t wake_queue;
+static TaskHandle_t agent_task_handle;
 static volatile bool taking, has_ip;
 static volatile TickType_t wait_ticks;
 static volatile unsigned takes, returns, starts, stops, events, published, commands;
@@ -35,6 +37,7 @@ BaseType_t __real_xQueueSemaphoreTake(QueueHandle_t queue, TickType_t ticks);
 BaseType_t __wrap_xQueueSemaphoreTake(QueueHandle_t queue, TickType_t ticks)
 {
     bool agent = !strcmp(pcTaskGetName(NULL), "eh_agent");
+    if (agent && !agent_task_handle) agent_task_handle = xTaskGetCurrentTaskHandle();
     if (agent && !wake_queue) wake_queue = queue;
     bool observe = agent && queue == wake_queue;
     if (observe) {
@@ -107,6 +110,7 @@ void app_main(void)
     CHECK(eh_nvs_set_str(EH_KEY_TOKEN, "eh_dev_qemu_dummy_not_a_credential") == ESP_OK);
     CHECK(eh_tunnel_enable(NULL) == ESP_ERR_NOT_SUPPORTED);
     CHECK(eh_cmd_register("qemu.probe", "simulator probe", probe_command) == ESP_OK);
+    size_t heap_before = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     CHECK(eh_agent_start() == ESP_OK);
 
     idle("initial_offline");
@@ -149,6 +153,20 @@ void app_main(void)
     printf("ESPHUB-AGENT-QEMU PASS disconnect_backoff deadline_reconnect elapsed_ms=%" PRId64
            " wait_ticks=%" PRIu32 "\n", elapsed_ms, (uint32_t)backoff_ticks);
     subscribed();
+    size_t heap_after = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    size_t heap_min = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    size_t heap_largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    size_t stack_hwm = agent_task_handle
+        ? (size_t)uxTaskGetStackHighWaterMark(agent_task_handle) * sizeof(StackType_t)
+        : 0;
+    size_t stack_peak = CONFIG_EH_TASK_STACK > stack_hwm
+        ? (size_t)CONFIG_EH_TASK_STACK - stack_hwm
+        : (size_t)CONFIG_EH_TASK_STACK;
+    printf("ESPHUB-AGENT-QEMU MEMORY heap_before=%u heap_after=%u heap_min=%u heap_largest=%u "
+           "agent_stack_total=%u agent_stack_hwm=%u agent_stack_peak=%u\n",
+           (unsigned)heap_before, (unsigned)heap_after, (unsigned)heap_min, (unsigned)heap_largest,
+           (unsigned)CONFIG_EH_TASK_STACK, (unsigned)stack_hwm, (unsigned)stack_peak);
+    CHECK(stack_hwm >= 1024);
     printf("ESPHUB-AGENT-QEMU PASS ALL starts=%u stops=%u commands=%u published=%u\n",
            starts, stops, commands, published);
     /* Host runner checks for panics for another 200 ms before terminating QEMU. */
