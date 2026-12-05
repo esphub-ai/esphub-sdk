@@ -667,14 +667,21 @@ static void handle_req(const cJSON *root)
             r = run_cmd(n->valuestring, argv, data, err, sizeof(err));
         }
     } else if (strcmp(op, "provision.reset") == 0) {
-        const char *keys[] = {"mqtt_identity", "mqtt_grant", "hub", EH_KEY_TOKEN};
-        r = eh_nvs_set_str(EH_KEY_WIFIS, "[]");
-        for (size_t i = 0; r == ESP_OK && i < sizeof(keys)/sizeof(keys[0]); ++i) {
-            r = eh_nvs_erase(keys[i]);
+        if (!eh_is_bootloader() && !eh_bootloader_partition()) {
+            /* Without a Launcher nothing can set the device up again over USB or the
+             * setup hotspot, so keep the registration and the saved networks. */
+            r = ESP_ERR_NOT_FOUND;
+            snprintf(err, sizeof(err), "reset refused: no EspHub Bootloader on this device");
+        } else {
+            const char *keys[] = {"mqtt_identity", "mqtt_grant", "hub", EH_KEY_TOKEN};
+            r = eh_nvs_set_str(EH_KEY_WIFIS, "[]");
+            for (size_t i = 0; r == ESP_OK && i < sizeof(keys)/sizeof(keys[0]); ++i) {
+                r = eh_nvs_erase(keys[i]);
+            }
+            if (r == ESP_OK) r = select_bootloader();
+            if (r == ESP_OK) eh_schedule_reboot(500);
+            if (r != ESP_OK) snprintf(err, sizeof(err), "reset failed: " EH_ERR_FMT, EH_ERR_ARG(r));
         }
-        if (r == ESP_OK) r = select_bootloader();
-        if (r == ESP_OK) eh_schedule_reboot(500);
-        if (r != ESP_OK) snprintf(err, sizeof(err), "reset failed: " EH_ERR_FMT, EH_ERR_ARG(r));
     } else if (strcmp(op, "reboot") == 0) {
         r = op_reboot(args, data, err, sizeof(err));
     } else if (strcmp(op, "install") == 0 && !eh_is_bootloader()) {
