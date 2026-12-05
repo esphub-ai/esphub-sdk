@@ -46,6 +46,15 @@
 
 #define TAG EH_TAG
 
+/* The private TLS pool for boards without PSRAM hooks mbedTLS's allocator, which needs
+ * CONFIG_MBEDTLS_CUSTOM_MEM_ALLOC; eh_tunnel_enable() refuses that path without it. Leave the
+ * hook out otherwise, because apps that build their own mbedTLS may not declare it. */
+#if !defined(EH_TUNNEL_HOST_SIM) && defined(CONFIG_MBEDTLS_CUSTOM_MEM_ALLOC) && CONFIG_MBEDTLS_CUSTOM_MEM_ALLOC
+#define EH_TUNNEL_TLS_POOL 1
+#else
+#define EH_TUNNEL_TLS_POOL 0
+#endif
+
 #define EH_TUNNEL_PROTO_VERSION 1
 #define EH_TUNNEL_HDR_BYTES 5
 #define EH_TUNNEL_MIN_STREAMS 1
@@ -157,7 +166,9 @@ static uint8_t *s_tls_pool_raw;
 static size_t s_tls_pool_size;
 static multi_heap_handle_t s_tls_heap;
 static SemaphoreHandle_t s_tls_pool_lock;
+#if EH_TUNNEL_TLS_POOL
 static bool s_tls_hook_installed;
+#endif
 static uint32_t s_tls_alloc_cnt;
 static uint32_t s_tls_fail_cnt;
 static size_t s_tls_max_single;
@@ -165,6 +176,7 @@ static size_t s_tls_peak_multi_heap;
 static size_t s_tls_handshake_peak_multi_heap;
 static size_t s_stack_min_free_bytes;
 
+#if EH_TUNNEL_TLS_POOL
 static bool ptr_in_tls_pool(const void *p)
 {
     if (!p || !s_tls_pool_raw) return false;
@@ -213,6 +225,7 @@ static void tunnel_mbedtls_free(void *ptr)
     }
     free(ptr);
 }
+#endif
 
 static void log_mem_stage(const char *stage)
 {
@@ -1290,10 +1303,12 @@ esp_err_t eh_tunnel_enable(const eh_tunnel_config_t *user_cfg)
             free_preallocated();
             return ESP_ERR_NO_MEM;
         }
+#if EH_TUNNEL_TLS_POOL
         if (!s_tls_hook_installed) {
             mbedtls_platform_set_calloc_free(tunnel_mbedtls_calloc, tunnel_mbedtls_free);
             s_tls_hook_installed = true;
         }
+#endif
     }
 #endif
 
