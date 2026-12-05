@@ -20,6 +20,12 @@ static volatile unsigned takes, returns, starts, stops, events, published, comma
 static volatile int64_t start_us, stop_us;
 static cJSON *control;
 static const char *phase = "startup";
+static volatile bool res_ok;
+static char res_error[192];
+
+#define HUB "qemu.invalid"
+#define TOKEN "eh_dev_qemu_dummy_not_a_credential"
+#define WIFIS "[{\"s\":\"qemu-net\",\"p\":\"qemu-pass\"}]"
 
 #define CHECK(condition) do { if (!(condition)) { \
     printf("ESPHUB-AGENT-QEMU FAIL %s: %s (line %d)\n", phase, #condition, __LINE__); \
@@ -56,8 +62,8 @@ esp_err_t __wrap_eh_net_start(void) { return ESP_OK; }
 bool __wrap_eh_net_has_ip(void) { return has_ip; }
 bool __wrap_eh_iot_start(const char *boot, const char *hub, const char *token)
 {
-    CHECK(boot && *boot && !strcmp(hub, "qemu.invalid"));
-    CHECK(!strcmp(token, "eh_dev_qemu_dummy_not_a_credential"));
+    CHECK(boot && *boot && !strcmp(hub, HUB));
+    CHECK(!strcmp(token, TOKEN));
     start_us = esp_timer_get_time();
     starts++;
     return true;
@@ -74,7 +80,9 @@ bool __wrap_eh_iot_publish(cJSON *frame, bool confirm)
     const char *name = cJSON_GetStringValue(cJSON_GetObjectItem(frame, "name"));
     if (type && !strcmp(type, "event") && name && !strcmp(name, "qemu.queued")) published++;
     if (type && !strcmp(type, "res")) {
-        CHECK(cJSON_IsTrue(cJSON_GetObjectItem(frame, "ok")));
+        const char *error = cJSON_GetStringValue(cJSON_GetObjectItem(frame, "error"));
+        res_ok = cJSON_IsTrue(cJSON_GetObjectItem(frame, "ok"));
+        strlcpy(res_error, error ? error : "", sizeof(res_error));
         published++;
     }
     return true;
@@ -96,6 +104,57 @@ static void idle(const char *name)
     CHECK(taking && wait_ticks == portMAX_DELAY && takes == before && returns == resumed);
     printf("ESPHUB-AGENT-QEMU PASS %s infinite_no_poll\n", name);
 }
+/* Sends one Hub command and waits for its response frame. */
+static void request(const char *op, const char *args)
+{
+    static unsigned seq = 1;
+    char frame[192];
+    seq++;
+    snprintf(frame, sizeof(frame),
+             "{\"command\":{\"id\":\"00000000-0000-4000-8000-%012u\",\"seq\":%u,\"op\":\"%s\",\"args\":%s}}",
+             seq, seq, op, args);
+    unsigned before = published;
+    control = cJSON_Parse(frame);
+    CHECK(control);
+    eh_agent_notify();
+    AWAIT(published == before + 1, 300);
+}
+static void credentials_kept(void)
+{
+    char value[64];
+    CHECK(eh_nvs_get_str("hub", value, sizeof(value)) == ESP_OK && !strcmp(value, HUB));
+    CHECK(eh_nvs_get_str(EH_KEY_TOKEN, value, sizeof(value)) == ESP_OK && !strcmp(value, TOKEN));
+    CHECK(eh_nvs_get_str(EH_KEY_WIFIS, value, sizeof(value)) == ESP_OK && !strcmp(value, WIFIS));
+}
+/* The probe app has the default ESP-IDF partition table and no EspHub Bootloader (Launcher).
+ * Bootloader-only operations must fail without restarting the device or losing its registration.
+ * QEMU runs with -no-reboot, and idle() fails if a restart is scheduled. */
+static void without_bootloader(void)
+{
+    phase = "no_bootloader_enter";
+    CHECK(eh_enter_bootloader() == ESP_ERR_NOT_FOUND);
+    CHECK(eh_nvs_get_u8(EH_KEY_HOLD, 0) == 0);
+    idle("no_bootloader_enter");
+
+    phase = "no_bootloader_reboot";
+    request("reboot", "{\"target\":\"bootloader\"}");
+    CHECK(!res_ok && strstr(res_error, "cannot enter bootloader"));
+    CHECK(eh_nvs_get_u8(EH_KEY_HOLD, 0) == 0);
+    idle("no_bootloader_reboot");
+
+    phase = "no_bootloader_install";
+    request("install", "{}");
+    CHECK(!res_ok && !strcmp(res_error, "Enter bootloader mode before OTA"));
+    idle("no_bootloader_install");
+
+    phase = "no_bootloader_reset";
+    request("provision.reset", "{}");
+    CHECK(!res_ok);
+    credentials_kept();
+    CHECK(strstr(res_error, "no EspHub Bootloader"));
+    CHECK(eh_connected());
+    idle("no_bootloader_reset");
+}
 static void subscribed(void)
 {
     events = IOT_SUBSCRIBED;
@@ -106,8 +165,9 @@ static void subscribed(void)
 void app_main(void)
 {
     CHECK(eh_nvs_init() == ESP_OK);
-    CHECK(eh_nvs_set_str("hub", "qemu.invalid") == ESP_OK);
-    CHECK(eh_nvs_set_str(EH_KEY_TOKEN, "eh_dev_qemu_dummy_not_a_credential") == ESP_OK);
+    CHECK(eh_nvs_set_str("hub", HUB) == ESP_OK);
+    CHECK(eh_nvs_set_str(EH_KEY_TOKEN, TOKEN) == ESP_OK);
+    CHECK(eh_nvs_set_str(EH_KEY_WIFIS, WIFIS) == ESP_OK);
     CHECK(eh_tunnel_enable(NULL) == ESP_ERR_NOT_SUPPORTED);
     CHECK(eh_cmd_register("qemu.probe", "simulator probe", probe_command) == ESP_OK);
     size_t heap_before = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
@@ -134,7 +194,10 @@ void app_main(void)
     CHECK(control);
     eh_agent_notify();
     AWAIT(commands == 1 && published == 2, 300);
+    CHECK(res_ok);
     idle("mqtt_command_wakes");
+
+    without_bootloader();
 
     phase = "disconnect_backoff";
     events = IOT_OFFLINE;
