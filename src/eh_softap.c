@@ -19,7 +19,6 @@
 #include "esp_event.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
-#include "esp_mac.h"
 #include "esp_netif.h"
 #include "esp_ota_ops.h"
 #include "esp_wifi.h"
@@ -206,7 +205,7 @@ static bool open_hotspot(void)
     if (!dns) dns = xTaskCreate(dns_task, "eh_dns", 3072, NULL, 3, NULL) == pdPASS;
     wifi_config_t ap = {.ap = {.channel = 1, .max_connection = 4, .authmode = WIFI_AUTH_OPEN}};
     uint8_t mac[6] = {0};
-    esp_read_mac(mac, ESP_MAC_WIFI_SOFTAP);
+    eh_wifi_mac(true, mac);
     ap.ap.ssid_len = snprintf((char *)ap.ap.ssid, sizeof(ap.ap.ssid), "EspHub-%02X%02X", mac[4], mac[5]);
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.stack_size = 6144;

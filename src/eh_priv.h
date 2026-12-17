@@ -29,6 +29,7 @@ void *eh_malloc_large(size_t size);
 /* Observe uplinks and load saved networks; never touches the Wi-Fi driver. */
 esp_err_t eh_net_start(void);
 esp_err_t eh_wifi_init(void);
+esp_err_t eh_wifi_mac(bool ap, uint8_t mac[6]);
 /* Hand the station between the SDK (true) and the application (false). */
 esp_err_t eh_wifi_set_managed(bool enabled);
 bool eh_wifi_managed(void);

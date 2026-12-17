@@ -287,10 +287,9 @@ void eh_event(const char *name, const char *json)
 static const char image_profile[] __attribute__((section(".rodata_custom_desc"), aligned(4))) = EH_IMAGE_PROFILE "\0" EH_OTA_CAPABILITY;
 #endif
 
-static void report_mac(cJSON *o, const char *field, esp_mac_type_t type)
+static void report_mac(cJSON *o, const char *field, esp_err_t read, const uint8_t mac[6])
 {
-    uint8_t mac[6];
-    if (esp_read_mac(mac, type) != ESP_OK) return;
+    if (read != ESP_OK) return;
     char address[18];
     snprintf(address, sizeof(address), "%02x:%02x:%02x:%02x:%02x:%02x",
              mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
@@ -303,10 +302,11 @@ static void hello_fill(cJSON *o)
     cJSON_AddStringToObject(o, "role", launcher ? "bootloader" : "app");
     char ble_address[18];
     if (eh_ble_address(ble_address)) cJSON_AddStringToObject(o, "ble_address", ble_address);
+    uint8_t mac[6];
 #if CONFIG_EH_NET_OPENETH
-    report_mac(o, "net_mac", ESP_MAC_ETH);
+    report_mac(o, "net_mac", esp_read_mac(mac, ESP_MAC_ETH), mac);
 #else
-    report_mac(o, "net_mac", ESP_MAC_WIFI_STA);
+    report_mac(o, "net_mac", eh_wifi_mac(false, mac), mac);
 #endif
     const esp_partition_t *bootloader = launcher ? esp_ota_get_running_partition() : eh_bootloader_partition();
     esp_app_desc_t desc;
