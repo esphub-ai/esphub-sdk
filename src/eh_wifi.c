@@ -26,7 +26,9 @@
 #include "esp_log.h"
 #include "mbedtls/platform_util.h"
 #include "esp_wifi.h"
+#include "esp_mac.h"
 #include "esp_netif.h"
+#include "soc/soc_caps.h"
 #include "cJSON.h"
 
 typedef struct {
@@ -629,6 +631,17 @@ static void wifi_task(void *arg)
     }
 }
 
+/* Chips with a radio derive their Wi-Fi MACs from eFuse. A host without one (ESP32-P4 with
+ * ESP-Hosted) reads them from the co-processor, which needs Wi-Fi initialised first. */
+esp_err_t eh_wifi_mac(bool ap, uint8_t mac[6])
+{
+#if SOC_WIFI_SUPPORTED
+    return esp_read_mac(mac, ap ? ESP_MAC_WIFI_SOFTAP : ESP_MAC_WIFI_STA);
+#else
+    return esp_wifi_get_mac(ap ? WIFI_IF_AP : WIFI_IF_STA, mac);
+#endif
+}
+
 esp_err_t eh_wifi_init(void)
 {
     s_list_mu = xSemaphoreCreateMutex();
@@ -726,6 +739,7 @@ esp_err_t eh_wifi_set_managed(bool enabled)
 
 #else /* QEMU / OpenCores Ethernet: no Wi-Fi */
 esp_err_t eh_wifi_set_managed(bool enabled) { return enabled ? ESP_ERR_NOT_SUPPORTED : ESP_OK; }
+esp_err_t eh_wifi_mac(bool ap, uint8_t mac[6]) { return ESP_ERR_NOT_SUPPORTED; }
 bool eh_wifi_managed(void) { return false; }
 void eh_wifi_learn(void) { }
 int eh_wifi_list(eh_wifi_config_t *out, int max) { return 0; }

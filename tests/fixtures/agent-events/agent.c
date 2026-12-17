@@ -559,6 +559,7 @@ esp_err_t esp_ota_set_boot_partition(const esp_partition_t *p) { return boot_err
 const esp_app_desc_t *esp_app_get_description(void) { return &descriptor; }
 esp_err_t esp_ota_get_partition_description(const esp_partition_t *p, esp_app_desc_t *desc) { *desc = descriptor; return ESP_OK; }
 esp_err_t esp_read_mac(uint8_t *mac, esp_mac_type_t type) { memset(mac, 0, 6); return ESP_OK; }
+esp_err_t eh_wifi_mac(bool ap, uint8_t mac[6]) { memset(mac, 0, 6); return ESP_OK; }
 uint32_t esp_get_free_heap_size(void) { return 100000; }
 size_t heap_caps_get_free_size(unsigned caps) { return 100000; }
 size_t heap_caps_get_largest_free_block(unsigned caps) { return 100000; }
