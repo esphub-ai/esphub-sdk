@@ -19,7 +19,7 @@
 #include "sdkconfig.h"
 #include "eh_priv.h"
 
-#if !CONFIG_EH_NET_OPENETH
+#if !CONFIG_EH_NET_ETHERNET_ONLY
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "esp_log.h"
@@ -235,7 +235,7 @@ int eh_tx_power_cmd(int argc, char **argv, eh_out_t *out)
     return 0;
 }
 
-#else /* QEMU / OpenCores Ethernet: no Wi-Fi */
+#else /* Ethernet only */
 void eh_tx_power_boot(void) { }
 void eh_tx_power_service(void) { }
 void eh_wifi_apply_tx_power(void) { }

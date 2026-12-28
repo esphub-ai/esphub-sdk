@@ -46,6 +46,8 @@ esp_err_t eh_enter_bootloader(void);
  * eh_agent_start() from an application task, before the app initializes Wi-Fi. Idempotent.
  * Returns ESP_ERR_INVALID_STATE if the agent has not started or the app already owns Wi-Fi.
  * With CONFIG_EH_NET_OPENETH=y (QEMU) it starts OpenCores Ethernet instead.
+ * On hardware with CONFIG_EH_NET_ETHERNET_ONLY=y this returns ESP_ERR_NOT_SUPPORTED.
+ * Start the board's Ethernet driver and attach an ESP_NETIF_DEFAULT_ETH() interface.
  *
  * Apps that manage Wi-Fi themselves do not call it. They read the saved networks with
  * eh_wifi_list(), and the agent remembers the network the app joins, so the bootloader

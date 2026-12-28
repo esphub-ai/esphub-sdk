@@ -303,7 +303,7 @@ static void hello_fill(cJSON *o)
     char ble_address[18];
     if (eh_ble_address(ble_address)) cJSON_AddStringToObject(o, "ble_address", ble_address);
     uint8_t mac[6];
-#if CONFIG_EH_NET_OPENETH
+#if CONFIG_EH_NET_ETHERNET_ONLY
     report_mac(o, "net_mac", esp_read_mac(mac, ESP_MAC_ETH), mac);
 #else
     report_mac(o, "net_mac", eh_wifi_mac(false, mac), mac);

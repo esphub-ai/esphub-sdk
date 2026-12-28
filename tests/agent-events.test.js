@@ -119,6 +119,13 @@ for (const ota of [false, true]) {
           compileC([join(fixture, "net.c"), "-o", net], { extra: flags });
           runTestBinary(net);
         });
+        await t.test("Ethernet-only firmware observes link changes without Wi-Fi", () => {
+          const net = join(dir, "ethernet-test");
+          compileC([join(fixture, "net.c"), "-o", net], {
+            extra: [...flags, "-DCONFIG_EH_NET_ETHERNET_ONLY=1"],
+          });
+          runTestBinary(net);
+        });
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });

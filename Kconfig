@@ -18,6 +18,16 @@ menu "EspHub agent (esp-bootloader SDK)"
         help
             For Espressif QEMU builds (-nic user,model=open_eth). Wi-Fi is not initialised.
 
+    config EH_NET_ETHERNET_ONLY
+        bool "Ethernet only (no Wi-Fi driver)" if !EH_NET_OPENETH
+        default y if EH_NET_OPENETH
+        default n
+        help
+            For boards with a wired Ethernet interface and no Wi-Fi radio.
+            The board starts its own Ethernet driver. The agent observes the
+            default ETH_DEF interface and does not use Wi-Fi or a setup AP.
+            OpenCores on QEMU continues to start its own emulated interface.
+
     config EH_MAX_CMDS
         int "Max registered commands"
         default 24
@@ -46,6 +56,6 @@ menu "EspHub agent (esp-bootloader SDK)"
 
     config EH_SOFTAP_WIFI
         bool
-        default y if EH_LAUNCHER && ESP_WIFI_SOFTAP_SUPPORT && !EH_NET_OPENETH
+        default y if EH_LAUNCHER && ESP_WIFI_SOFTAP_SUPPORT && !EH_NET_ETHERNET_ONLY
 
 endmenu

@@ -18,7 +18,7 @@
 #include "eh_priv.h"
 #include "eh_agent_ext.h"
 
-#if !CONFIG_EH_NET_OPENETH
+#if !CONFIG_EH_NET_ETHERNET_ONLY
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
@@ -737,7 +737,7 @@ esp_err_t eh_wifi_set_managed(bool enabled)
     return err;
 }
 
-#else /* QEMU / OpenCores Ethernet: no Wi-Fi */
+#else /* Ethernet only */
 esp_err_t eh_wifi_set_managed(bool enabled) { return enabled ? ESP_ERR_NOT_SUPPORTED : ESP_OK; }
 esp_err_t eh_wifi_mac(bool ap, uint8_t mac[6]) { return ESP_ERR_NOT_SUPPORTED; }
 bool eh_wifi_managed(void) { return false; }

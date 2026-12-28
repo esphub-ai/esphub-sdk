@@ -32,7 +32,9 @@ static esp_err_t esp_event_loop_create_default(void) { return ESP_OK; }
 static esp_netif_t *esp_netif_get_handle_from_ifkey(const char *key) { return NULL; }
 static esp_err_t esp_netif_get_ip_info(esp_netif_t *netif, esp_netif_ip_info_t *ip) { return ESP_FAIL; }
 static bool esp_netif_is_netif_up(esp_netif_t *n) { return false; }
+#if !CONFIG_EH_NET_ETHERNET_ONLY
 static esp_err_t esp_wifi_sta_get_ap_info(wifi_ap_record_t *ap) { return ESP_FAIL; }
+#endif
 typedef void (*event_handler_t)(void *, esp_event_base_t, int32_t, void *);
 static event_handler_t handlers[7];
 static void *handler_args[7];
@@ -56,6 +58,18 @@ int main(void)
     assert(eh_net_start() == ESP_OK);
     assert(!managed_calls); /* starting the agent never takes the Wi-Fi driver */
     ip_event_got_ip_t ip = { .ip_info.ip.addr = 42 };
+#if CONFIG_EH_NET_ETHERNET_ONLY
+    assert(!handlers[IP_EVENT_STA_GOT_IP] && !handlers[IP_EVENT_STA_LOST_IP]);
+    assert(!handlers[WIFI_EVENT_STA_DISCONNECTED]);
+    assert(eh_manage_wifi() == ESP_ERR_NOT_SUPPORTED && !managed_calls);
+    handlers[IP_EVENT_ETH_GOT_IP](handler_args[IP_EVENT_ETH_GOT_IP], IP_EVENT, IP_EVENT_ETH_GOT_IP, &ip);
+    assert(eh_net_has_ip() && wakes == 1 && !got_ips);
+    char text[64];
+    eh_net_describe(text, sizeof(text));
+    assert(!strcmp(text, "ethernet ip=10.0.0.42 up"));
+    handlers[IP_EVENT_ETH_LOST_IP](handler_args[IP_EVENT_ETH_LOST_IP], IP_EVENT, IP_EVENT_ETH_LOST_IP, NULL);
+    assert(!eh_net_has_ip() && wakes == 2);
+#else
     wifi_event_sta_disconnected_t lost = { .reason = 7 };
     assert(handlers[IP_EVENT_STA_GOT_IP] && handlers[IP_EVENT_ETH_GOT_IP]);
     assert(handlers[IP_EVENT_STA_LOST_IP] && handlers[IP_EVENT_ETH_LOST_IP]);
@@ -74,5 +88,6 @@ int main(void)
     handlers[IP_EVENT_ETH_LOST_IP](handler_args[IP_EVENT_ETH_LOST_IP], IP_EVENT, IP_EVENT_ETH_LOST_IP, NULL);
     assert(!eh_net_has_ip() && wakes == 7);
     assert(eh_manage_wifi() == ESP_OK && managed_calls == 1); /* opt-in */
+#endif
     puts("native network loss wake callbacks: ok");
 }

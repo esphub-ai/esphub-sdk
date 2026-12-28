@@ -1,4 +1,4 @@
-/* Network bring-up: Wi-Fi STA (default) or OpenCores Ethernet for QEMU.
+/* Observe uplinks and optionally manage Wi-Fi STA or QEMU OpenCores Ethernet.
  * SPDX-License-Identifier: MIT */
 #include <stdio.h>
 #include <stdatomic.h>
@@ -9,7 +9,9 @@
 #include "esp_event.h"
 #include "esp_netif.h"
 #include "esp_timer.h"
+#if !CONFIG_EH_NET_ETHERNET_ONLY
 #include "esp_wifi.h"
+#endif
 #include "esp_check.h"
 #include "sdkconfig.h"
 #if CONFIG_EH_NET_OPENETH
@@ -51,7 +53,7 @@ static void on_ip(void *arg, esp_event_base_t base, int32_t id, void *data)
         ip_event_got_ip_t *ev = data;
         *address = ev->ip_info.ip.addr;
         ESP_LOGI(EH_TAG, "got ip " IPSTR, IP2STR(&ev->ip_info.ip));
-#if !CONFIG_EH_NET_OPENETH
+#if !CONFIG_EH_NET_ETHERNET_ONLY
         if (id == IP_EVENT_STA_GOT_IP) eh_wifi_on_got_ip();
 #endif
     } else {
@@ -60,7 +62,7 @@ static void on_ip(void *arg, esp_event_base_t base, int32_t id, void *data)
     eh_agent_notify();
 }
 
-#if !CONFIG_EH_NET_OPENETH
+#if !CONFIG_EH_NET_ETHERNET_ONLY
 static void on_wifi(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     if (id == WIFI_EVENT_STA_START) {
@@ -99,8 +101,10 @@ esp_err_t eh_net_start(void)
     if (e != ESP_OK && e != ESP_ERR_INVALID_STATE) {
         return e;
     }
+#if !CONFIG_EH_NET_ETHERNET_ONLY
     ESP_RETURN_ON_ERROR(observe_uplink("WIFI_STA_DEF", IP_EVENT_STA_GOT_IP, IP_EVENT_STA_LOST_IP, &s_sta_ip),
                         EH_TAG, "station IP");
+#endif
     ESP_RETURN_ON_ERROR(observe_uplink("ETH_DEF", IP_EVENT_ETH_GOT_IP, IP_EVENT_ETH_LOST_IP, &s_eth_ip),
                         EH_TAG, "Ethernet IP");
 #if CONFIG_LWIP_PPP_SUPPORT
@@ -108,7 +112,7 @@ esp_err_t eh_net_start(void)
                         EH_TAG, "PPP IP");
 #endif
 
-#if !CONFIG_EH_NET_OPENETH
+#if !CONFIG_EH_NET_ETHERNET_ONLY
     ESP_RETURN_ON_ERROR(eh_wifi_init(), EH_TAG, "wifi manager");
     ESP_RETURN_ON_ERROR(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, on_wifi, NULL), EH_TAG, "watch station");
 #endif
@@ -137,6 +141,8 @@ esp_err_t eh_manage_wifi(void)
     esp_err_t e = esp_eth_start(eth);
     started = e == ESP_OK;
     return e;
+#elif CONFIG_EH_NET_ETHERNET_ONLY
+    return ESP_ERR_NOT_SUPPORTED;
 #else
     esp_err_t e = eh_wifi_set_managed(true);
 #if CONFIG_EH_SOFTAP_WIFI
@@ -158,7 +164,7 @@ void eh_net_info(cJSON *obj)
     char ip[16];
     format_ip(ip);
     cJSON_AddStringToObject(obj, "ip", ip);
-#if !CONFIG_EH_NET_OPENETH
+#if !CONFIG_EH_NET_ETHERNET_ONLY
     wifi_ap_record_t ap;
     if (s_sta_ip && esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
         cJSON_AddNumberToObject(obj, "rssi", ap.rssi);
@@ -174,6 +180,8 @@ int eh_net_describe(char *buf, size_t len)
     format_ip(ip);
 #if CONFIG_EH_NET_OPENETH
     return snprintf(buf, len, "ethernet(openeth) ip=%s %s", ip[0] ? ip : "-", ip[0] ? "up" : "down");
+#elif CONFIG_EH_NET_ETHERNET_ONLY
+    return snprintf(buf, len, "ethernet ip=%s %s", ip[0] ? ip : "-", ip[0] ? "up" : "down");
 #else
     wifi_ap_record_t ap;
     if (s_sta_ip && esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
