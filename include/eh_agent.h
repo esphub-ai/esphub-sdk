@@ -9,7 +9,7 @@
  */
 #pragma once
 
-#define EH_SDK_VERSION "9.6.3"
+#define EH_SDK_VERSION "9.7.0"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -36,6 +36,26 @@ bool eh_connected(void);
 bool eh_message_send(const char *json, const char *reply_to);
 /* Non-blocking; returns a heap-owned JSON envelope or NULL. Free after use. */
 char *eh_message_receive(void);
+
+/* ---- Device State ------------------------------------------------------------------ */
+/* One private binary snapshot per registration. Blocking HTTPS calls from an application
+ * task after eh_agent_start() and network setup. No MQTT session or background sync. */
+#define EH_STATE_MAX_BYTES (1024u * 1024u)
+
+/* Replace the entire snapshot. (NULL, 0) saves an empty snapshot. */
+esp_err_t eh_state_write(const void *data, size_t size);
+/* Read raw bytes, without a terminator. ESP_ERR_NOT_FOUND before the first write.
+ * *size is required and reports the byte count on success or ESP_ERR_INVALID_SIZE
+ * for a short buffer. (NULL, 0, &size) can be used to check the required size. */
+esp_err_t eh_state_read(void *data, size_t capacity, size_t *size);
+
+/* Callbacks run synchronously, in order, with chunks of at most 512 bytes. The source
+ * must fill exactly length bytes. The sink must consume them before returning. Return
+ * an error to abort. Commit downloaded data only after the whole read returns ESP_OK. */
+typedef esp_err_t (*eh_state_source_t)(void *ctx, void *data, size_t length);
+typedef esp_err_t (*eh_state_sink_t)(void *ctx, const void *data, size_t length);
+esp_err_t eh_state_write_stream(size_t size, eh_state_source_t source, void *ctx);
+esp_err_t eh_state_read_stream(eh_state_sink_t sink, void *ctx);
 
 /* Reboot into the bootloader and hold it for this boot. Does not return on success. */
 esp_err_t eh_enter_bootloader(void);

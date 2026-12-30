@@ -17,6 +17,30 @@ void app_main(void)
 }
 ```
 
+## Device State
+
+Starting with v9.7.0, an app can save **one private snapshot per device**. An owner can read the last upload even while the board is in deep sleep. The app chooses the format and keeps any history it needs inside that snapshot. A write replaces the entire previous value. The limit is **1 MiB (1,048,576 bytes)**, including any application headers.
+
+Call from an application task after `eh_agent_start()` once the network and [TLS clock](docs/porting.md#time) are ready. These are blocking HTTPS calls using the provisioned Hub and device token. They work independently of the MQTT session. Existing apps need no changes. The SDK starts no timer or background transfer for State.
+
+```c
+#include "eh_agent.h"
+
+esp_err_t save_before_sleep(void)
+{
+    static const char snapshot[] =
+        "{\"battery_pct\":82,\"soil_pct\":31,\"watering_utc\":[\"2026-12-29T22:00:00Z\"]}";
+    return eh_state_write(snapshot, sizeof(snapshot) - 1);
+}
+```
+
+- `eh_state_read(buffer, capacity, &size)` reads raw bytes. On success, use exactly `size` bytes. Add your own terminator for strings. If the buffer is too small, the call returns `ESP_ERR_INVALID_SIZE` with the required size and leaves the buffer untouched. Use `eh_state_read(NULL, 0, &size)` to check the size.
+- `ESP_ERR_NOT_FOUND` on read means the device has never written a snapshot on a State-capable Hub. `eh_state_write(NULL, 0)` saves an empty one. Reading it returns `ESP_OK` with size zero.
+- `eh_state_write_stream(size, source, ctx)` pulls exactly `size` bytes. Fill every requested chunk or return an error. `eh_state_read_stream(sink, ctx)` pushes each chunk to the sink. Both use a 512-byte transfer buffer in addition to the usual HTTP/TLS resources. The [example](examples/device_state.c) shows small JSON snapshots and streaming from and to a file.
+- Wait for `ESP_OK` before sleeping or committing a downloaded file. An interrupted upload of fewer than the declared bytes keeps the old snapshot. If the response is lost after all bytes were sent, read back to check which snapshot was saved. Keep uploads small on battery power.
+
+An owner can call EspHub MCP `state_read` with `device_id` and `devices:read`. It returns size, UTC upload time and small text directly, with bounded base64 pages for larger or binary data. Application timestamps describe when a reading was taken. The upload time describes when the Hub received it. [Protocol and pagination](https://github.com/esphub-ai/esphub#device-state).
+
 ## Wi-Fi
 
 The saved networks (up to `EH_WIFI_MAX`, most recently used first) are shared with the EspHub Bootloader. USB setup, the bootloader's setup hotspot and the Hub's `wifi_add` tool write them.
@@ -90,7 +114,7 @@ With CMake, before `project()` in the top-level `CMakeLists.txt`:
 include(FetchContent)
 FetchContent_Populate(eh_agent
     GIT_REPOSITORY https://github.com/esphub-ai/esphub-sdk.git
-    GIT_TAG v9.2.0
+    GIT_TAG v9.7.0
     SOURCE_DIR ${CMAKE_BINARY_DIR}/eh_agent)
 list(APPEND EXTRA_COMPONENT_DIRS ${CMAKE_BINARY_DIR}/eh_agent)
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
@@ -102,7 +126,7 @@ With the ESP-IDF component manager, in `main/idf_component.yml`:
 dependencies:
   eh_agent:
     git: https://github.com/esphub-ai/esphub-sdk.git
-    version: v9.2.0
+    version: v9.7.0
 ```
 
 ## Versions
